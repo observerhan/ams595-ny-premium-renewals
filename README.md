@@ -9,6 +9,7 @@ We use multiple linear regression to predict the percentage change in the approv
 | File | Contents |
 |---|---|
 | `prepare_data.py` | Downloads the public filings, reads the plans, matches renewals, checks premiums and saves the two datasets. |
+| `analysis.ipynb` | Data exploration, two multiple linear regressions, coefficient tables and evaluation on 2027. Includes the executed tables and plots. |
 | `data/individual.csv` | 14,452 individual-market observations. |
 | `data/small_group.csv` | 86,889 small-group observations. |
 
@@ -54,26 +55,40 @@ The script finds the 31 historical filings on the DFS 2023 final-exhibits page. 
 
 Year is excluded from the predictors. We assume the relationship between plan characteristics and renewal changes is reasonably stable over these recent years. The 2027 test evaluates that assumption.
 
-For example, load and split the individual data with
+The notebook uses prior premium, `log(1 + prior_members)`, a missing-enrollment indicator, rating region, metal level, product type, plan design and insurer identity. Prior premium is divided by 100 so its coefficient describes a $100 difference. Categories become dummy variables with one reference category each. Missing enrollment is replaced with the training median; the separate missing indicator distinguishes these records from reported zeros. All preprocessing is fitted using training data only.
 
-```python
-import pandas as pd
+The two models use NumPy least squares, following the matrix approach in Python Lecture 5. The notebook explains dummy encoding and the use of `np.linalg.lstsq` instead of explicitly inverting a matrix. It follows Tamhane and Dunlop (2000), *Statistics and Data Analysis: From Elementary to Intermediate*, Chapter 11: least squares (§11.2), residual analysis (§11.5), dummy variables (§11.6.3), and training/test evaluation (§11.8).
 
-data = pd.read_csv("data/individual.csv", dtype={"insurer_naic": str})
-train = data[data["benefit_year"] < 2027]
-test = data[data["benefit_year"] == 2027]
+The test concerns later renewals for known insurers: all test insurers occur in training. About 91.2% of individual and 94.3% of small-group test rows also have a plan–region pair observed in training. For a test on unfamiliar insurers, keep all rows from each insurer together and omit insurer identity from that version of the model. Repeated plans and shared insurer decisions mean the rows should not be treated as independent insurer decisions for significance tests.
 
-predictors = [
-    "prior_premium", "prior_members", "rating_region",
-    "metal_level", "product_type", "plan_design", "insurer_naic"
-]
-X_train = train[predictors]
-y_train = train["rate_change_pct"]
+## Running the analysis
+
+The notebook reads the existing CSVs; rebuilding the source data is not required. Install these packages once:
+
+```bash
+python -m pip install numpy pandas matplotlib notebook
 ```
 
-The categorical columns need encoding before fitting a regression. Fit encoding and missing-value treatment using training data. Prior enrollment is missing in 5.4% of individual rows and 21.0% of small-group rows. The extraction script preserves these blanks.
+From the repository folder, open the notebook and run its cells from top to bottom:
 
-Compare each regression's mean absolute error with a model that predicts its market's average training outcome. For a test on unfamiliar insurers, keep all rows from each insurer together and omit insurer identity from that version of the model.
+```bash
+python -m notebook analysis.ipynb
+```
+
+The notebook keeps its tables and figures inline and creates no additional data files. GitHub also displays the saved outputs without running Python.
+
+## First regression results
+
+The model specification was fixed before examining the 2027 outcomes. The benchmark predicts each market's mean training outcome for every test row. MAE and RMSE are in percentage points; smaller values are better.
+
+| Market, 2027 test | Benchmark MAE | Regression MAE | Regression RMSE | Regression R² |
+|---|---:|---:|---:|---:|
+| Individual | 6.23 | 5.31 | 8.39 | -0.182 |
+| Small group | 4.58 | 6.64 | 8.93 | -2.084 |
+
+The individual regression improves on the training-mean benchmark, but its errors remain substantial. The small-group regression performs worse than the benchmark. Both negative test R² values indicate poor prediction relative to the retrospective test mean; that test mean was not used to fit or predict.
+
+Observed average increases are lower in 2027 than in the pooled training years, and the regressions overpredict on average. The notebook retains the agreed exclusion of year and reports this result without adjusting the specification using test performance. These results do not establish that the assumed relationship is stable across years. Further model choices should use validation within 2024–2026; 2027 has now been examined and should not be repeatedly reused for model selection.
 
 ## Running the extraction
 
