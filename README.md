@@ -139,45 +139,7 @@ There are two unresolved `plan_design` conflicts in the individual data. Both co
 
 Before request filtering, enrollment is missing for 512 individual and 16,594 small-group rows. In 125 and 339 of those groups, respectively, only some versions have missing counts. Their known partial sums are left missing as combined totals. Complete counts sum to zero for 2,249 individual and 33,307 small-group rows. Version suffixes and `exchange_csr` are omitted from the final tables.
 
-## Verify the proposed prices
 
-Proposed premiums come from the official **Proposed Rates** link for each filing. Matching uses filing ID, market, insurer NAIC, 14-character basic plan ID, rating region and benefit year. The filing's Exhibit 23 supplies its NAIC code. The parser also checks the HIOS issuer code against the first five characters of the plan ID.
-
-The coverage must match the approved-rate calculation. We read January single-subscriber prices from the Individual Rate column of family-tier tables, or age 40 in age-based tables. The parser checks headings and effective dates because worksheet names vary.
-
-Each retained row must have one verified proposed price. Rows with missing, conflicting or unverified requests are dropped in every year before export. Verified zero and negative requested changes are retained. No plan-level request is filled by imputation, interpolation or a filing-wide average.
-
-The following source problems need additional checks.
-
-- **Fidelis 2026, `CECO-134513476`.** The proposed and approved downloads were identical. The script checks all 124 relevant proposed plan–region prices against PDF pages 43 and 171 of the original application. The cover records submission on May 15, 2025 and generation on May 28, while the filing was Assigned. Both dates precede the August 29 rate decisions. The script also checks the filing ID, NAIC, market and January coverage. It accepts a posted price only when it matches the independently submitted price exactly. [Application](https://myportal.dfs.ny.gov/documents/538523/45010862/NYQHC_IND_BOTHX_CECO-134513476_Application) · [DFS decisions](https://myportal.dfs.ny.gov/web/prior-approval/ind-and-sg-medical/summary-of-2026-requested-rate-actions)
-- **Highmark small group 2024, `HLTH-133667407`.** The proposed workbook puts NAIC `55204` in the HIOS issuer field. PDF pages 1–2, 76 and 88 of the application establish the filing, NAIC and HIOS issuers `49526` and `36346`. The script verifies those fields before accepting this specific header correction. Proposed prices still come from the official proposed workbook. [Application](https://myportal.dfs.ny.gov/documents/538523/30694419/Highmark_SG_OFFX_HLTH-133667407_Application.pdf)
-- **CDPHP small group 2024, `CAPD-133641927`.** Four proposed workbook sheets all say January but contain different quarterly prices. The May 2023 application identifies first-quarter employee-only premiums. The script matches plan IDs on PDF pages 114–115 to prices on pages 122–123 by their printed row positions. It checks the filing, date, NAIC and first-quarter instructions, then requires the workbook price to match that independent amount. This resolves all 160 affected retained groups. [Application](https://myportal.dfs.ny.gov/documents/538523/30694419/CDPHP_SG_BOTHX_CAPD-133641927_Application.pdf)
-
-## Check the exported row counts
-
-| Market | Benefit year | Before request filter | Dropped | Retained |
-|---|---:|---:|---:|---:|
-| Individual | 2024 | 1,425 | 24 | 1,401 |
-| Individual | 2025 | 1,449 | 64 | 1,385 |
-| Individual | 2026 | 1,315 | 50 | 1,265 |
-| Individual | 2027 | 1,239 | 64 | 1,175 |
-| Small group | 2024 | 13,521 | 0 | 13,521 |
-| Small group | 2025 | 12,496 | 0 | 12,496 |
-| Small group | 2026 | 15,764 | 0 | 15,764 |
-| Small group | 2027 | 15,236 | 0 | 15,236 |
-| **Total** | | **62,445** | **202** | **62,243** |
-
-All remaining request gaps are in the individual market. Aetna's posted proposed workbooks have the wrong effective years in 2025 and 2027, leaving 64 unverified rows in each year. Highmark omits 24 relevant prices in 2024 and 48 in 2026. Independent Health omits two Buffalo prices in 2026. Those rows are excluded.
-
-The retained data has 76 negative requests for individual plans and 276 for small groups. There are no exact 0% requests in these sources. The filtering rule keeps any verified zero because it checks for missing values.
-
-## Calculate the filing mean available before approval
-
-For a new prediction, `filing_mean_requested_pct` uses verified proposed prices and a single matching previous-year price from final Exhibit 23. Matching uses the same basic plan ID, insurer, market and region. Each comparable plan–region price contributes once, even when the source has several versions.
-
-The mean is calculated before current approvals determine which rows enter the modeling sample. As a result, it can include plans later excluded from the sample and can differ from the mean of the retained rows. The subset search uses this exported mean to calculate the candidate predictor `R − F`. Both markets selected the raw requested change.
-
-If a future filing has no matching prior prices, the script uses its published requested action as the filing reference. This does not supply missing plan-level requests. None of the 101 retained filings requires this option.
 
 ## Rebuild the CSVs
 
