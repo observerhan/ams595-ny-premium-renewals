@@ -2,16 +2,16 @@
 
 AMS595 group project at Stony Brook University.
 
-We predict the approved percentage change in a renewing health plan's monthly premium. We fit separate models for the individual and small-group markets. The project compares one slope per market with a separate slope for each insurer in that market.
+We predict the approved percentage change in a renewing health plan's monthly premium. For each of the individual and small-group markets, we use best subset selection to choose predictors for a multiple linear regression. We compare its forecasts with the historical market mean, two full multiple regressions, and regressions that estimate differences among plans in the same filing.
 
-A **filing** is an insurer's application to the New York Department of Financial Services (DFS) for new premiums. A filing can contain many plans and regions. The models use how much each plan's requested change differs from its filing's average request. They estimate the filing's overall approval level from earlier years.
+A **filing** is an insurer's application to the New York Department of Financial Services (DFS) for new premiums. A filing can contain many plans and regions. We use both the plan's requested change and its difference from the filing's average request as candidate predictors.
 
 ## Open and run the notebooks
 
 | Notebook | Contents |
 |---|---|
 | [Data exploration](data_exploration.ipynb) | Counts, missing values, summaries and plots of the prepared 2024–2026 data. |
-| [Shared-slope regression](shared_slope.ipynb) | One slope per market, selection of history weights, result tables, worked predictions and residual plots. |
+| [Best subset selection and shared-slope regression](shared_slope.ipynb) | Predictor selection by market, fitted coefficients, validation and 2027 comparisons, and prediction errors. Also fits the shared-slope model. |
 | [Insurer-specific regression](insurer_slopes.ipynb) | A slope for each insurer, comparison with the shared model, result tables, residual plots and errors by company. |
 
 Each notebook reads both CSVs directly. The saved tables and plots can be viewed on GitHub. To rerun a notebook locally, open a terminal in the repository folder and install the packages below.
@@ -21,7 +21,7 @@ python -m pip install numpy pandas matplotlib notebook
 python -m notebook
 ```
 
-Open the notebook and run its cells from top to bottom. Each model notebook has a **2027 test results** section with MAE, RMSE, R-squared and mean error. The `scores()` function calculates these measures. It is called explicitly inside the evaluation loop as `model_scores = scores(future[approved], values)`.
+Open a notebook and run its cells from top to bottom. The model notebooks report mean absolute error, root mean squared error, R-squared and mean error for 2027.
 
 The inputs contain 5,226 individual observations and 57,017 small-group observations. The preparation script rebuilds both files from the public sources. [Individual data](data/individual.csv) · [Small-group data](data/small_group.csv) · [Preparation script](prepare_data.py)
 
@@ -49,27 +49,27 @@ For example, a previous price of $500, a proposed price of $560 and an approved 
 | Column | Meaning and current use |
 |---|---|
 | `rate_change_pct` | Approved percentage change. This is the outcome to predict. |
-| `requested_rate_change_pct` | Verified plan-level requested percentage change. Used to calculate the plan's difference from its filing average. |
+| `requested_rate_change_pct` | Verified plan-level request. The subset search considers the raw request and the request minus the filing mean separately. |
 | `filing_id` | SERFF application ID. Groups plans from the same filing when calculating training differences. |
 | `filing_mean_requested_pct` | Average requested change across comparable proposed plan–region prices in the filing, calculated before using the new approval decision. |
-| `insurer_naic` | Legal insurer code. Used to calculate company histories and company slopes across name changes. |
+| `insurer_naic` | Legal insurer code. A categorical candidate in the multiple regression. Also identifies companies for historical means and insurer-specific slopes. |
 | `insurer` | Company name for reading and summarizing the data. |
 | `benefit_year` | Year of the new premium. Used to select training and evaluation rows. |
 | `plan_id` | The 14-character basic plan ID. Used to identify and match observations. |
-| `rating_region` | New York region where the plan is offered. Used to identify rows and describe regional differences. |
-| `metal_level` | Bronze, Silver, Gold, Platinum or catastrophic coverage. Used in data exploration. |
-| `product_type` | Network arrangement, such as HMO, EPO, PPO or POS. Kept as a plan description. |
-| `plan_design` | Standard or nonstandard design. Kept as a plan description. |
-| `prior_premium` | Previous comparable monthly premium in dollars. Used to calculate both percentage changes. |
-| `prior_members` | Enrollment summed across the plan's retained versions in that region. Used in data exploration. |
+| `rating_region` | New York region where the plan is offered. Part of the observation key and a categorical candidate. |
+| `metal_level` | Bronze, Silver, Gold, Platinum or catastrophic coverage. A categorical candidate. |
+| `product_type` | Network arrangement, such as HMO, EPO, PPO or POS. A categorical candidate. |
+| `plan_design` | Standard or nonstandard design. A categorical candidate. |
+| `prior_premium` | Previous comparable monthly premium in dollars. Denominator for both percentage changes and a numerical candidate in units of $100. |
+| `prior_members` | Enrollment summed across the plan's retained versions in that region. The count and its missingness form one candidate group. |
 
-The current regressions use requested changes, filing averages and insurer history. Year and plan ID determine the data split and observation identity. Enrollment, metal level, region, product type and plan design describe the sample. The approved premium is used to calculate and verify the outcome inside the script, then omitted from the exported tables.
+Year determines when a row is available for training or evaluation. The plan and filing IDs are used for identification and matching. The preparation script uses the approved premium to calculate and verify the outcome, then omits it from the exported tables.
 
 ## Combine versions of each basic plan
 
 The script matches plans and checks prices at the version level first. It then groups versions using the key above. Each shared field must have one distinct reported value. That value is kept. A field with unresolved conflicting values is left missing and reported in the extraction log. Premiums and percentage changes are never averaged across conflicting versions.
 
-Enrollment is summed only when every version has a reported count. If any count is missing, the combined enrollment remains missing. A complete set of reported counts that sums to zero remains zero. The current model formulas can predict rows with missing enrollment or plan design because those fields are used for description.
+Enrollment is summed only when every version has a reported count. If any count is missing, the combined enrollment remains missing. A complete set of reported counts that sums to zero remains zero. The exported tables preserve missing values. The multiple regressions handle them when preparing predictors for each training period.
 
 Before filtering for verified requests, 14,452 individual version rows become 5,428 basic-plan rows. The 86,889 small-group version rows become 57,017 basic-plan rows. That gives 62,445 rows in total. Every group's previous premium, approved premium and approved percentage change agrees across versions. The final keys are unique.
 
@@ -109,9 +109,26 @@ All remaining request gaps are in the individual market. Aetna's posted proposed
 
 The retained data has 76 negative requests for individual plans and 276 for small groups. There are no exact 0% requests in these sources. The filtering rule keeps any verified zero because it checks for missing values.
 
-## Understand the prediction
+## Best subset selection
 
-Both regressions use this formula.
+For each market, we fit ordinary least squares regressions with an intercept and try every combination of nine predictor groups. The first four are the raw requested change (`R`), the request minus its filing mean (`R − F`), previous premium in units of $100, and enrollment. The other five are rating region, metal level, product type, plan design and legal insurer. All indicators for one categorical field enter or leave together. The enrollment group includes `log(1 + prior_members)` and an indicator for a missing count.
+
+For each training period, we use its median enrollment to fill missing counts before taking the logarithm. We label missing categories `Unknown` and use the alphabetically first training category as the reference for each field. If a category is new in an evaluation year, its indicators take their training proportions. Its predicted category effect is then the training-frequency-weighted average effect. This allows us to score all 12 rows for an insurer that first appeared in the individual market in 2025.
+
+We fit on 2024 to predict 2025, then fit on 2024–2025 to predict 2026. For each subset we average its two yearly mean absolute errors, giving each year equal weight. We choose the subset with the smallest average, then refit it on 2024–2026 for the 2027 comparison. Every row is weighted equally within its year.
+
+Each market has 512 possible subsets, including the intercept alone. A subset is eligible when the training data determine a unique set of coefficients in both validation fits. In 2024, the filing mean `F` is constant within each insurer. Including `R`, `R − F` and insurer together makes one column a linear combination of the others in that training period. This excludes 64 subsets from selection, leaving 448 eligible subsets per market. The full model with `R − F` can still be fitted on the longer 2024–2026 training period and is reported below as a benchmark.
+
+| Market | Selected predictor groups | 2025 MAE | 2026 MAE | Average validation MAE |
+|---|---|---:|---:|---:|
+| Individual | Raw request, previous premium, rating region, metal level, product type, plan design, insurer | 5.267 | 4.209 | 4.737779 |
+| Small group | Raw request, product type, insurer | 3.798 | 3.276 | 3.537061 |
+
+The second-ranked individual subset omits product type and has an average error of 4.739974 points. The second-ranked small-group subset uses raw request and insurer, with an average error of 3.537224 points. These differences are small relative to the prediction errors. The ranking measures performance over two validation years and gives limited evidence about the value of any one variable in another year.
+
+## Shared and insurer-specific slopes
+
+The two slope benchmarks use this formula.
 
 ```text
 predicted approved change = historical starting level
@@ -134,19 +151,19 @@ An insurer's slope is unreliable when its requests barely vary within its filing
 
 For a new prediction, `filing_mean_requested_pct` uses verified proposed prices and a single matching previous-year price from final Exhibit 23. Matching uses the same basic plan ID, insurer, market and region. Each comparable plan–region price contributes once, even when the source has several versions.
 
-The mean is calculated before current approvals determine which rows enter the modeling sample. As a result, it can include plans later excluded from the sample and can differ from the mean of the retained rows. During slope fitting, both training differences use the same retained rows in each historical filing.
+The mean is calculated before current approvals determine which rows enter the modeling sample. As a result, it can include plans later excluded from the sample and can differ from the mean of the retained rows. Multiple regression uses this exported mean for `R − F` in both training and evaluation. The shared and insurer-specific slope benchmarks center training requests and approvals using the same retained rows in each historical filing, then use the exported filing mean for prediction.
 
 If a future filing has no matching prior prices, the script uses its published requested action as the filing reference. This does not supply missing plan-level requests. None of the 101 retained filings requires this option.
 
 ## Read the model results
 
-| Evaluation year | Years used to fit slopes and histories | Use |
+| Evaluation year | Years used for fitting | Use |
 |---|---|---|
-| 2025 | 2024 | Validation for choosing history weights |
-| 2026 | 2024–2025 | Validation for choosing history weights |
+| 2025 | 2024 | Validation for choosing subsets and history weights |
+| 2026 | 2024–2025 | Validation for choosing subsets and history weights |
 | 2027 | 2024–2026 | Later-year comparison |
 
-The 2025 and 2026 scores reflect the same years used to choose the history weights. The 2027 outcomes are used for evaluation after fitting on 2024–2026. Earlier project work had already examined 2027, so its results are a retrospective comparison.
+The 2025 and 2026 scores reflect the same years used to choose the subsets and history weights. The 2027 outcomes are used for evaluation after fitting on 2024–2026. Earlier project work had already examined 2027, so its results are a retrospective comparison.
 
 The baseline predicts the mean of the earlier training outcomes in each market. All methods use the same evaluation rows. The 2027 sample has 1,175 individual observations and 15,236 small-group observations, from 13 and 11 filings respectively.
 
@@ -162,17 +179,23 @@ The evaluation-year mean in R-squared differs from the training mean used by the
 | 2027 market | Method | MAE (points) | RMSE (points) | R-squared | Mean error (points) |
 |---|---|---:|---:|---:|---:|
 | Individual | Historical market mean | 6.781 | 9.800 | −0.310 | −4.770 |
+| Individual | Earlier full regression (raw request and plan characteristics) | 6.478 | 9.395 | −0.204 | −5.047 |
+| Individual | Earlier full regression plus `R − F` | 5.978 | 8.479 | 0.019 | −4.739 |
+| Individual | Best subset | 6.468 | 9.387 | −0.202 | −5.014 |
 | Individual | Shared slope | 4.695 | 7.143 | 0.304 | −4.664 |
 | Individual | Insurer-specific slopes | 4.670 | 7.137 | 0.305 | −4.664 |
 | Small group | Historical market mean | 4.264 | 5.285 | −0.089 | −1.514 |
+| Small group | Earlier full regression (raw request and plan characteristics) | 5.252 | 7.838 | −1.397 | −4.968 |
+| Small group | Earlier full regression plus `R − F` | 4.832 | 6.880 | −0.847 | −4.596 |
+| Small group | Best subset | 5.009 | 7.720 | −1.325 | −4.630 |
 | Small group | Shared slope | 3.853 | 4.766 | 0.114 | −1.502 |
 | Small group | Insurer-specific slopes | 3.853 | 4.765 | 0.114 | −1.502 |
 
-The shared slope reduces 2027 MAE by 30.8% for individual plans and 9.6% for small groups relative to the baseline. Insurer-specific slopes reduce individual MAE by a further 0.024 points. Their small-group improvement is less than 0.001 points. The shared slope gives nearly the same accuracy with fewer coefficients, so it is the main project model.
+The selected regressions had smaller 2027 mean absolute errors than the earlier full regressions in both markets. They beat the historical average for individual plans and had a larger error than that average for small groups. Adding `R − F` to the earlier full regressions gave smaller 2027 errors than the selected subsets. The shared and insurer-specific slope methods gave the smallest errors in this comparison.
 
-Both individual models predict an average approved increase of 12.22%, compared with the observed 7.55%. Their negative mean errors show the overprediction seen in the residual plots. Changing the slope adjusts differences among plans, while both models use the same estimate of a filing's approval level. A filing whose approval level differs from its history can therefore have many errors in the same direction.
+The full regressions use raw request, previous premium, enrollment with its missing-count indicator, rating region, metal level, product type, plan design and insurer. The second full regression adds `R − F` to those same predictors. [Earlier model and saved results](https://github.com/observerhan/ams595-ny-premium-renewals/blob/ca104ca2a9ce89d9230c179788ecf452dd184112/analysis.ipynb)
 
-The earlier multiple regression used the absolute request and plan characteristics. Its 2027 MAE on the same rows was 6.478 for individual plans and 5.252 for small groups. [Earlier model and saved results](https://github.com/observerhan/ams595-ny-premium-renewals/blob/ca104ca2a9ce89d9230c179788ecf452dd184112/analysis.ipynb)
+All methods overpredicted 2027 individual approvals on average. The selected regression's average error (actual minus predicted) was −5.014 points. Both slope benchmarks predicted an average increase of 12.22%, compared with the observed 7.55%. Only three training years were available, and many plans share a filing. A change in a filing's overall approval level can therefore affect many predictions together.
 
 ## Rebuild the CSVs
 
