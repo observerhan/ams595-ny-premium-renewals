@@ -2,7 +2,7 @@
 
 AMS595 group project at Stony Brook University.
 
-We predict the approved percentage change in a renewing health plan's monthly premium in New York. We fit a separate multiple linear regression for the individual and small-group markets. Best subset selection chooses the predictors for each regression using earlier years. We compare the 2027 predictions with the historical market mean.
+We predict the approved percentage change in a renewing health plan's monthly premium in New York. We select predictors once in the individual market and once in the small-group market. We then fit a separate regression for each legal insurer within its market. Each insurer can have its own relationship between the requested increase and the approved increase.
 
 A **filing** is an insurer's application to the New York Department of Financial Services (DFS) for new premiums. One filing can contain requests for many plans and regions. The insurer's requested increase for each plan is available before DFS decides its approved rate.
 
@@ -11,7 +11,7 @@ A **filing** is an insurer's application to the New York Department of Financial
 | Notebook | Contents |
 |---|---|
 | [Data exploration](data_exploration.ipynb) | Counts, missing values, summaries and plots of the prepared data. |
-| [Best subset regression](best_subset.ipynb) | Predictor selection, fitted coefficients, 2027 performance and diagnostic plots for each market. |
+| [Insurer regressions with best subset selection](best_subset.ipynb) | Market-wide predictor selection, insurer-specific fits, 2027 performance, and prediction and residual plots for each market and insurer. |
 
 Each notebook reads both CSVs directly. The saved tables and plots can be viewed on GitHub. To rerun a notebook locally, open a terminal in the repository folder and install the packages below.
 
@@ -24,60 +24,68 @@ Open a notebook and run its cells from top to bottom. The regression notebook re
 
 The inputs contain 5,226 individual observations and 57,017 small-group observations. The preparation script rebuilds both files from the public sources. [Individual data](data/individual.csv) · [Small-group data](data/small_group.csv) · [Preparation script](prepare_data.py)
 
-## Best subset selection
+## Selecting predictors for each market
 
-For each market, we fit ordinary least squares regressions with an intercept and try every combination of nine predictor groups. The first four are the raw requested change (`R`), the request minus its filing mean (`R − F`), previous premium in units of $100, and enrollment. The other five are rating region, metal level, product type, plan design and legal insurer. All indicators for one categorical field enter or leave together. The enrollment group includes `log(1 + prior_members)` and an indicator for a missing count.
+We combine the insurers in each market to choose a common list of predictors. We try every combination of nine groups using ordinary least squares with an intercept. The candidates are the plan's requested percentage change, the request minus its filing mean, previous monthly premium per $100, enrollment, rating region, metal level, product type, plan design and legal insurer. All categories of a field enter or leave together. Enrollment contributes two columns, `log(1 + prior_members)` and an indicator for missing enrollment.
 
-For each training period, we use its median enrollment to fill missing counts before taking the logarithm. We label missing categories `Unknown` and use the alphabetically first training category as the reference for each field. If a category is new in an evaluation year, its indicators take their training proportions. Its predicted category effect is then the training-frequency-weighted average effect. This allows us to score all 12 rows for an insurer that first appeared in the individual market in 2025.
+For each combination, we train on 2024 to predict 2025, then train on 2024–2025 to predict 2026. We rank the combinations by the average of their two yearly mean absolute errors, giving the two years equal weight. Each observation receives equal weight within its year. Of 512 possible subsets in each market, 448 have uniquely determined coefficients in both fits. In 2024, each insurer has one filing mean. Including the insurer, raw request and request minus its filing mean together therefore makes 64 subsets redundant.
 
-We fit on 2024 to predict 2025, then fit on 2024–2025 to predict 2026. For each subset we calculate the mean absolute error (MAE) in each year and average the two values, giving each year equal weight. We choose the subset with the smallest average, then refit it on 2024–2026 for the 2027 comparison. Every row is weighted equally within its year.
+| Market | Predictor groups selected across insurers |
+|---|---|
+| Individual | Requested change, previous premium, rating region, metal level, product type, plan design, insurer |
+| Small group | Requested change, product type, insurer |
 
-Each market has 512 possible subsets, including the intercept alone. A subset is eligible when the training data determine a unique set of coefficients in both validation fits. In 2024, the filing mean `F` is constant within each insurer. Including `R`, `R − F` and insurer together makes one column a linear combination of the others in that training period. This excludes 64 subsets from selection, leaving 448 eligible subsets per market.
+For every fit, preprocessing uses only the training period for that market. Missing enrollment takes the training median, and reported zeros stay zero. Missing categories are labeled `Unknown`. The alphabetically first training category is the reference for each field. If a category first appears in an evaluation year, its indicators take their average training values.
 
-| Market | Selected predictor groups | 2025 MAE | 2026 MAE | Average validation MAE |
-|---|---|---:|---:|---:|
-| Individual | Raw request, previous premium, rating region, metal level, product type, plan design, insurer | 5.267 | 4.209 | 4.737779 |
-| Small group | Raw request, product type, insurer | 3.798 | 3.276 | 3.537061 |
+## Fitting a regression for each insurer
 
-The second-ranked individual subset omits product type and has an average error of 4.739974 points. The second-ranked small-group subset uses raw request and insurer, with an average error of 3.537224 points. These differences are small relative to the prediction errors. The ranking measures performance over two validation years and gives limited evidence about the value of any one variable in another year.
-
-## Fitted regressions
-
-Using coefficients estimated from 2024–2026, the 2027 prediction equations are approximately
+With the predictor list fixed, we estimate each insurer’s coefficients using its own earlier observations in that market. The legal insurer code identifies which equation to use. Each insurer has one intercept, so the insurer code itself drops out of its equation. The two forms below use different intercepts, slopes and category effects for each insurer.
 
 ```text
-Individual = −1.58553 + 0.71650 × requested change + 0.05888 × (previous premium / 100)
-             + rating region, metal level, product type, plan design and insurer coefficients
+Individual predicted change = intercept + request slope × requested change
+                            + premium slope × (previous monthly premium / 100)
+                            + rating region, metal level, product type and plan design effects
 
-Small group = −2.18227 + 0.90000 × requested change
-              + product type and insurer coefficients
+Small-group predicted change = intercept + request slope × requested change
+                             + product type effect
 ```
 
-The previous premium is in dollars, and a 12% requested change enters as 12. For each categorical predictor, add the fitted coefficient for the plan's category. The reference category contributes zero. The notebook lists every coefficient and reference category.
+For example, UnitedHealthcare Insurance Company of New York (NAIC 60093) offered EPO and PPO small-group products in its training data. Its fitted equation is approximately `−4.1523 + 0.5269 × requested change − 1.1708 × PPO`, where PPO is 1 for a PPO plan and 0 for an EPO plan. A 20% requested increase enters as 20. The resulting predicted increase is 6.39% for an EPO plan and 5.22% for a PPO plan.
 
-## Results for 2027
+An insurer’s history can support some predictions even when two individual effects cannot be estimated separately. For example, if the insurer has always offered only one product type, its intercept and the effect of that product need only have a known sum to predict another observation of that type. Where the company’s data cannot determine the prediction for a plan, or the company is new, we use the selected regression fitted across that market to supply the prediction. All observations stay in the evaluation.
 
-The historical market mean baseline predicts the average approved change across the 2024–2026 training rows in each market. It predicts 12.324% for every 2027 individual observation and 10.885% for every 2027 small-group observation. The individual regression uses 4,051 training rows and the small-group regression uses 41,781. Each regression and its baseline are evaluated on the same 2027 rows: 1,175 individual observations from 13 filings and 15,236 small-group observations from 11 filings.
+## Prediction results
 
-| Market | Method | MAE (points) | RMSE (points) | R-squared | Mean error (points) |
+We used the selected predictors to calculate the insurer regressions’ errors in the two earlier years. The predictor lists were chosen using those same years. The benchmark in each market is the historical market mean, which predicts the average approved change across all earlier training rows for every plan in the evaluation year.
+
+| Market | Method | 2025 mean absolute error | 2026 mean absolute error |
+|---|---|---:|---:|
+| Individual | Insurer regressions | 4.710 | 7.378 |
+| Individual | Historical market mean | 6.743 | 7.323 |
+| Small group | Insurer regressions | 3.780 | 3.387 |
+| Small group | Historical market mean | 4.795 | 6.097 |
+
+For the 2027 evaluation, the training data contain 4,051 individual and 41,781 small-group observations from 2024–2026. Their mean approved changes are 12.324% and 10.885%, respectively. The 2027 individual results cover 1,175 observations across 13 insurers, including 1,127 insurer-specific predictions and 48 predictions supplied by the market fit. The small-group results cover 15,236 observations across 11 insurers, all scored using their own insurer’s regression.
+
+| 2027 market | Method | MAE (points) | RMSE (points) | R-squared | Mean error (points) |
 |---|---|---:|---:|---:|---:|
+| Individual | Insurer regressions | 5.393 | 7.472 | 0.238 | −5.222 |
 | Individual | Historical market mean | 6.781 | 9.800 | −0.310 | −4.770 |
-| Individual | Best subset regression | 6.468 | 9.387 | −0.202 | −5.014 |
+| Small group | Insurer regressions | 3.745 | 4.716 | 0.132 | −3.374 |
 | Small group | Historical market mean | 4.264 | 5.285 | −0.089 | −1.514 |
-| Small group | Best subset regression | 5.009 | 7.720 | −1.325 | −4.630 |
 
-The individual regression reduces mean absolute error by 0.313 percentage points relative to the historical mean. The small-group regression increases it by 0.745 points. Both regressions overpredict on average. In the individual market, the mean predicted increase is 12.568% and the observed mean is 7.554%. In the small-group market, those means are 14.001% and 9.371%. The actual-versus-predicted and residual plots in the notebook show how the errors vary across plans.
+In 2027 the insurer regressions reduced mean absolute error relative to the historical mean by 1.388 percentage points in the individual market and 0.519 points in the small-group market. Both markets still overpredicted approvals on average.
 
 | Measure | Meaning |
 |---|---|
-| MAE | Mean absolute error, in percentage points. Smaller is better. |
-| RMSE | Root mean squared error, in percentage points. Large errors have more influence than in MAE. Smaller is better. |
-| R-squared | 1 minus the model's squared error divided by the squared error from using the evaluation year's actual mean. A value of 1 is perfect, 0 matches that reference, and a negative value has greater squared error. |
-| Mean error | Mean of actual minus predicted, in percentage points. Negative means overprediction on average. Positive means underprediction on average. |
+| Mean absolute error (MAE) | Average size of a prediction error, in percentage points. |
+| Root mean squared error (RMSE) | Square each error, take the average, then take the square root. Large errors have greater influence on this measure. |
+| R-squared | One minus the ratio of total squared prediction error to total squared deviations from the actual 2027 market mean. A positive value means less squared error than predicting that evaluation-year mean. |
+| Mean error | Average of actual minus predicted, in percentage points. A negative value indicates overprediction on average. |
 
-The evaluation-year mean in R-squared differs from the training mean used by the forecasting baseline. This is why the baseline's test R-squared can be negative.
+The notebook shows actual versus predicted changes and residuals first for each market, then for every insurer within that market. A point above the diagonal in the actual-versus-predicted plot is an overprediction. The same plan falls below zero in the residual plot. Market MAE is the average of the insurer MAEs weighted by their numbers of test observations.
 
-The 2025 and 2026 outcomes were used to choose the predictor subsets. The 2027 outcomes were examined during project development. These results describe a retrospective prediction exercise for a later year. Only three training years were available, and plans in the same filing share a decision period.
+Every insurer evaluated in 2027 had only two or three earlier annual filings in its market. UnitedHealthcare’s 2027 small-group requests, for example, ranged from 39.62% to 44.11%, above its earlier maximum of 30.01%. Its average predicted increase was 17.76% and the average approval was 7.30%. We examined the 2027 outcomes during model development, so the results describe a retrospective comparison.
 
 ## Understand one row
 
@@ -106,7 +114,7 @@ For example, a previous price of $500, a proposed price of $560 and an approved 
 | `requested_rate_change_pct` | Verified plan-level request. The subset search considers the raw request and the request minus the filing mean separately. |
 | `filing_id` | Application ID. Identifies which plans belong to the same filing. |
 | `filing_mean_requested_pct` | Average requested change across comparable proposed plan–region prices in the filing, calculated before using the new approval decision. |
-| `insurer_naic` | Legal insurer code. A categorical predictor selected in both markets. |
+| `insurer_naic` | Legal insurer code. A candidate during market-wide selection and the grouping variable for fitting an insurer’s own coefficients. |
 | `insurer` | Company name for reading and summarizing the data. |
 | `benefit_year` | Year of the new premium. Used to select training and evaluation rows. |
 | `plan_id` | The 14-character basic plan ID. Used to identify and match observations. |
