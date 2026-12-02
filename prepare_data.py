@@ -1,4 +1,12 @@
-"""Prepare basic-plan renewal data for the AMS595 insurance project."""
+"""Build individual.csv and small_group.csv from public DFS rate filings.
+
+The steps are to download the sources, match renewing plans, check their prices,
+combine versions of each basic plan, and attach verified requested changes.
+Each final row is one basic plan in one insurer, market, region and year.
+
+DFS files use several layouts. The separate reading functions below handle
+those layouts. Source-specific checks are explained in the README.
+"""
 
 from collections import defaultdict
 from datetime import date
@@ -19,9 +27,10 @@ import xlrd
 from lxml import html
 from pypdf import PdfReader
 
-# Change this folder if you want to store the downloaded filings elsewhere.
+# Save the finished CSVs in the repository's data folder.
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
+# Change DOWNLOAD_DIR to choose where the reusable source downloads are stored.
 DOWNLOAD_DIR = ROOT.parent / "ams595_downloads"
 REGIONS = {1: "Albany", 2: "Buffalo", 3: "Mid-Hudson", 4: "New York",
            5: "Rochester", 6: "Syracuse", 7: "Utica", 8: "Long Island"}
@@ -68,7 +77,7 @@ def number(value):
 
 
 def money(value):
-    """Round a positive premium to cents using ordinary financial rounding."""
+    """Round positive premiums to cents, with half a cent rounded upward."""
     amount = number(value)
     if amount is not None and amount > 0:
         return amount.quantize(CENT, rounding=ROUND_HALF_UP)
@@ -76,7 +85,7 @@ def money(value):
 
 
 def column(headers, pattern):
-    """Find a worksheet column by its heading, using a regular expression."""
+    """Find the one heading that matches the text pattern; stop if it is ambiguous."""
     matches = []
     for index, heading in enumerate(headers):
         if re.search(pattern, heading, re.I):
@@ -89,7 +98,7 @@ def column(headers, pattern):
 
 # 2. Find the official sources.
 def discover_sources(years):
-    """Find final exhibits and, for 2024 onward, the approved-rate files."""
+    """Find final exhibits, proposed rates, approved rates and application links."""
     portal = "https://myportal.dfs.ny.gov/web/prior-approval/"
     markets = {"IND": "individual", "SG": "small_group"}
     sources = []
@@ -97,8 +106,8 @@ def discover_sources(years):
         exhibits_page = portal + f"{year}-final-exhibits"
         rates_page = portal + f"ind-and-sg-medical/additional-information-{year}"
 
-        # The rates page has one row per filing, with separate links for proposed
-        # and approved rates. Its last three percentage columns summarize the decision.
+        # Each row on the rates page describes one filing. Save its document links
+        # and the published lowest and highest approved percentage changes.
         rate_tables = {}
         if year >= 2024:
             for row in html.fromstring(download(rates_page)).xpath("//tr"):
@@ -140,7 +149,7 @@ def discover_sources(years):
 
 
 def index_exhibit_prices(history, plans):
-    """Collect final adult premiums once per basic plan and region in each year."""
+    """Store the distinct reported prices for each basic plan, region and year."""
     for plan in plans:
         for region, _, current, _ in plan["regions"]:
             if current is not None and current > 0:
@@ -149,7 +158,7 @@ def index_exhibit_prices(history, plans):
 
 
 def baseline_2023(sources, exhibit_history):
-    """Index 2023 adult premiums so we can check the 2024 starting premium."""
+    """Store 2023 adult premiums to check the previous price for 2024 renewals."""
     prices = defaultdict(dict)
     for source in sources:
         source = dict(source, year=2023)
@@ -168,7 +177,7 @@ def baseline_2023(sources, exhibit_history):
 def anthem_plan_types(pdf_bytes):
     # Anthem's final 2027 small-group Exhibit 18 workbook is encrypted. The same
     # table is printed in its public application (PDF pages 2198 through 2315).
-    # We take plan descriptions from this table. Approved prices come separately.
+    # Read network type and renewal status from the PDF and prices from the rate file.
     pdf = PdfReader(BytesIO(pdf_bytes))
     plans = {}
     for page_number in range(2198, 2316):
@@ -187,7 +196,7 @@ def anthem_plan_types(pdf_bytes):
 
 
 def read_plan_types(source, zip_bytes):
-    """Look up network type and renewal status by the 14-character base plan ID."""
+    """Find each basic plan's network type and renewal status in Exhibit 18."""
     if source["filing_id"] == "AWLP-134943106":
         return anthem_plan_types(download(source["application_url"]))
 
@@ -217,9 +226,9 @@ def read_plan_types(source, zip_bytes):
     for column in ["plan_id", "product_type", "plan_status"]:
         table[column] = table[column].str.strip()
 
-    # Some filings use a full variant ID in the base-plan field. Its first
-    # 14 characters identify the base plan. QHDHP EPO and QHDHP HMO name the
-    # network and also identify a high-deductible plan.
+    # Some filings include the two-character version suffix here. Remove it
+    # to get the 14-character basic plan ID. Remove the QHDHP prefix from
+    # network names so that QHDHP EPO is recorded as EPO, for example.
     table["plan_id"] = table["plan_id"].str.upper()
     table = table[table["plan_id"].str.fullmatch(r"\d{5}NY\d{7}(?:-?\d{2})?")].copy()
     table["plan_id"] = table["plan_id"].str[:14]
@@ -237,8 +246,7 @@ def read_plan_types(source, zip_bytes):
     return plans
 
 
-# Read regional premiums and match continuing plans.
-# Exhibit 23 contains the plan characteristics, regional premiums and March enrollment.
+# Read plan characteristics, regional premiums and March enrollment from Exhibit 23.
 
 
 HIOS_PLAN = re.compile(r'\d{5}NY\d{7}(?:\d{2})?')
@@ -266,6 +274,7 @@ def read_exhibit23(source, zip_bytes):
 
 
 def read_plan_sheet(source, year, name, sheet):
+    """Read one Exhibit 23 sheet and keep its adult-plan rows."""
     rows = iter(sheet.values)
     next(rows)  # DFS uses row 2 for group titles and row 3 for column names.
     groups = [clean(value) for value in next(rows)]
@@ -356,8 +365,8 @@ def renewal_candidates(plans, types_by_filing):
             same_product = previous[:10] == current[:10]
             old_status = clean(types.get(previous[:14], {}).get('plan_status')).lower()
 
-        # Some plans share a HIOS ID but differ in benefits. Use the complete
-        # tuple of characteristics to distinguish them during matching.
+        # Keep the full set of reported characteristics while checking the source
+        # records. Basic-plan versions are combined after the price checks.
         variant = plan['traits']
         for region, prior, new, members in plan['regions']:
             if prior is None or new is None:
@@ -367,15 +376,16 @@ def renewal_candidates(plans, types_by_filing):
                 prefix = (year - 1, market, plan['insurer_naic'])
                 old_offering = prefix + (previous, region)
                 same_plan = prefix + (current, region, plan['traits'])
-                # Some filings repeat a retired ID. Require last year's exact price,
-                # configuration and reported mapping to confirm the plan continued.
+                # Some filings repeat an old previous-plan ID. Accept the current ID
+                # as the predecessor only when last year's characteristics,
+                # price and reported previous ID all confirm the match.
                 if old_offering not in offerings and history.get(same_plan) == {(previous, prior)}:
                     effective_previous, stale_id = current, previous
                 elif not same_product or old_status == 'not offered':
                     continue
             count = number(members)
             if count is None or count < 0 or count != int(count):
-                count = ''  # Unknown or invalid count; keep actual zero enrollment.
+                count = ''  # A negative, fractional or missing count is unknown.
             else:
                 count = int(count)
             exchange = plan['exchange_csr']
@@ -392,7 +402,7 @@ def renewal_candidates(plans, types_by_filing):
 
 
 def build_candidates(plans, types_by_filing):
-    """Drop exact repeats and set aside conflicting records with the same plan key."""
+    """Remove repeated rows and exclude rows that disagree for the same plan key."""
     data = pd.DataFrame(renewal_candidates(plans, types_by_filing))
     values = [name for name in data.columns if name not in ['source_workbook', 'source_row']]
     data = data.drop_duplicates(subset=values)
@@ -401,9 +411,9 @@ def build_candidates(plans, types_by_filing):
     return data.to_dict('records')
 
 
-# 4. Compare each premium with an independent source.
-# In these filings the separate DFS price documents disagree. The checks below
-# use the same plan ID, rating region, single-adult tier and January effective date.
+# 4. Check previous and approved premiums against separate price documents.
+# A few DFS documents disagree. The named cases below need extra evidence
+# for the same plan, region, single-adult coverage and January effective date.
 FIDELIS_2026 = "CECO-134513476"
 FIDELIS_2027 = "CECO-134948674"
 METROPLUS_2026 = "MPHP-134514244"
@@ -414,6 +424,7 @@ CMS_2026 = "https://www.cms.gov/files/zip/newyorksbepuf2026.zip"
 
 
 def read_price_sheet(rows, year, excel_date_system, prices, check_issuer=False, issuer_aliases=None):
+    """Read January single-adult prices and check the insurer when requested."""
     january = date(year, 1, 1)
     effective = method = issuer = None
     columns = {}
@@ -502,16 +513,17 @@ def cms_confirmation_prices():
 
 
 def only_price(amounts):
-    """A missing price or multiple conflicting values cannot confirm a renewal."""
+    """Return the price only when the set contains exactly one distinct amount."""
     return next(iter(amounts)) if len(amounts) == 1 else None
 
 
 def prices_agree(a, b):
+    """Allow a one-cent rounding difference when comparing two reported prices."""
     return a is not None and b is not None and abs(a - b) <= CENT
 
 
 def verify_renewals(rows, sources, prior_prices):
-    """Check both endpoints before calculating each renewal's percentage change."""
+    """Verify the previous and approved premiums used in each renewal change."""
     approved, proposed, ranges = {}, {}, {}
     for source in sources:
         year, market, filing = int(source["year"]), source["market"], source["filing_id"]
@@ -528,8 +540,9 @@ def verify_renewals(rows, sources, prior_prices):
             ranges[filing] = (Decimal(str(source["approved_lowest_pct"])), Decimal(str(source["approved_highest_pct"])))
     cms = cms_confirmation_prices()
 
-    # Build independent checks from adjacent filings. A later training filing
-    # can confirm an older price; the holdout never decides which training rows survive.
+    # Compare prices reported in neighboring years. A later training year can
+    # confirm an earlier price. The 2027 test records are excluded from that
+    # later-year check when deciding which training records to keep.
     current_by_year, previous_in_training, variants = defaultdict(set), defaultdict(set), defaultdict(set)
     for row in rows:
         year, market, region = int(row["benefit_year"]), row["market"], int(row["region_id"])
@@ -569,8 +582,9 @@ def verify_renewals(rows, sources, prior_prices):
         elif filing == METROPLUS_2026 and old_matches and not new_matches and cms.get(current_key) == {new}:
             new_matches, evidence = True, "both_templates_cms_confirmed_current"
         elif filing in CHECK_2027 and old_matches and not new_matches:
-            # For three filings, the approved template differs slightly from the
-            # exhibit. Confirm continuation, variant agreement and DFS's published range.
+            # For these three filings, accept the approved rate file when the
+            # plan continues, all its versions agree, and the change falls
+            # within the range published by DFS.
             requested = only_price(proposed[filing].get(current_key, set()))
             continuing = row["plan_status"].lower().strip() in ("no change", "uniform mod", "uniform modification")
             low, high = ranges[filing]
@@ -613,7 +627,8 @@ def merge_plan_versions(data):
     conflicts = 0
     for group_key, versions in data.groupby(key, sort=True, dropna=False):
         row = dict(zip(key, group_key))
-        # A known partial sum is not the total. Any missing version makes it unknown.
+        # Sum enrollment only when every version has a reported count.
+        # Otherwise leave the total missing. Reported zeros stay zero.
         members = versions["prior_members"]
         row["prior_members"] = members.sum() if members.notna().all() else float("nan")
 
@@ -639,7 +654,7 @@ def merge_plan_versions(data):
 
 # 6. Match the insurer's proposed premiums before exporting either market.
 def fidelis_requested_confirmation(application_content):
-    """Read adult single-subscriber rates from the dated, pre-decision application."""
+    """Confirm the Fidelis 2026 proposed prices using its original application."""
     pdf = PdfReader(BytesIO(application_content))
     if len(pdf.pages) < 171:
         return {}
@@ -651,9 +666,9 @@ def fidelis_requested_confirmation(application_content):
         return {}
     submitted_date = date(int(submitted[3]), int(submitted[1]), int(submitted[2]))
     generated_date = date(int(generated[3]), int(generated[1]), int(generated[2]))
-    # The SERFF application was generated while still Assigned, before the DFS
-    # 2026 rate-decision announcement on August 29, 2025. This is document text,
-    # not a PDF file creation-time assumption.
+    # Check the dates and status printed on the application itself. They show
+    # that the document was submitted and generated before DFS announced
+    # the 2026 decisions on August 29, 2025.
     if not (submitted_date == date(2025, 5, 15)
             and generated_date == date(2025, 5, 28)
             and submitted_date <= generated_date < date(2025, 8, 29)
@@ -665,7 +680,7 @@ def fidelis_requested_confirmation(application_content):
         return {}
 
     prices = defaultdict(set)
-    # PDF page 43 is the original family-tier table; page 171 repeats it.
+    # PDF page 43 contains the original family-tier table. Page 171 repeats it.
     # Both include the 14-character plan ID, numeric rating area and Individual Rate.
     for page_number in [43, 171]:
         text = pdf.pages[page_number - 1].extract_text()
@@ -690,7 +705,7 @@ def fidelis_requested_confirmation(application_content):
 
 
 def cdphp_2024_requested_prices(pdf_bytes):
-    """Confirm Q1 prices where all four proposed template tabs say January."""
+    """Use the CDPHP application to identify first-quarter proposed prices."""
     pdf = PdfReader(BytesIO(pdf_bytes))
     if len(pdf.pages) < 152:
         return {}
@@ -709,11 +724,13 @@ def cdphp_2024_requested_prices(pdf_bytes):
         return {}
 
     prices = defaultdict(set)
-    # Exhibit 23 is printed across pages. Matching vertical positions pair each
-    # plan ID with its regional prices, retaining the blank discontinued rows.
+    # Plan IDs and prices are printed on different pages of Exhibit 23.
+    # Match their vertical page positions so blank rows keep their place.
     for id_page, rate_page, expected_ids in [(114, 122, 113), (115, 123, 23)]:
         ids = {}
 
+        # pypdf calls these functions for each piece of text on the page.
+        # position[4] and position[5] give its horizontal and vertical locations.
         def read_id(text, matrix, position, font, size):
             value = text.strip()
             if 149 < position[4] < 178 and re.fullmatch(r"94788NY\d{9}", value):
@@ -741,7 +758,7 @@ def cdphp_2024_requested_prices(pdf_bytes):
 
 
 def highmark_2024_issuer_aliases(application_content):
-    """Confirm a NAIC code mistakenly entered in the proposed HIOS header."""
+    """Check the insurer and HIOS codes in Highmark's original application."""
     pdf = PdfReader(BytesIO(application_content))
     if len(pdf.pages) < 88:
         return {}
@@ -766,8 +783,8 @@ def filing_requests(sources, naics_by_filing, exhibit_history):
     filing_means = {}
     for source in sources:
         filing, year, market = source["filing_id"], source["year"], source["market"]
-        # The filing's Exhibit 23 identifies its legal insurer. All source rows
-        # in that exhibit carry the same filing, market, year and company name.
+        # Exhibit 23 supplies the legal insurer code for this filing.
+        # Require exactly one code and a proposed-rate link for this filing ID.
         naics = naics_by_filing[filing]
         if len(naics) != 1 or filing not in source["proposed_url"]:
             print("Unverified proposed-rate filing identity:", filing)
@@ -792,8 +809,8 @@ def filing_requests(sources, naics_by_filing, exhibit_history):
             key = prefix + (plan, region)
             price = only_price(amounts)
             if confirmation is not None:
-                # Documentary evidence can resolve a conflicting template; do not
-                # assume that the first or smallest listed premium is the Q1 rate.
+                # For the named source problems, require a single price confirmed
+                # by the original application and present in the proposed workbook.
                 price = only_price(confirmation.get((plan, region), set()))
                 if price is None or price not in amounts:
                     statuses[key] = "unverified"
@@ -803,8 +820,8 @@ def filing_requests(sources, naics_by_filing, exhibit_history):
             else:
                 prices[key] = price
                 statuses[key] = "verified"
-                # One entry per proposed basic plan and region. Match against
-                # last year's final Exhibit 23, which was known before this filing.
+                # Add one requested change per basic plan and region. Use a single
+                # matching price from last year's final Exhibit 23 as the denominator.
                 old_key = (year - 1, market, naic, plan, region)
                 previous = only_price(exhibit_history.get(old_key, set()))
                 if previous is not None:
@@ -813,8 +830,9 @@ def filing_requests(sources, naics_by_filing, exhibit_history):
         if changes:
             filing_means[prefix] = float(sum(changes) / len(changes))
         else:
-            # A filing without any matching prior prices can still supply its
-            # own published requested percentage as a filing-level reference.
+            # If no prior prices match, use the filing's published requested
+            # percentage for this filing average. It does not fill a missing
+            # plan-level request. No retained filing currently needs this option.
             filing_means[prefix] = source["requested_filing_change_pct"]
             print("No same-ID prior prices; using the filing's requested action:", filing)
     return prices, statuses, filing_means
@@ -822,8 +840,9 @@ def filing_requests(sources, naics_by_filing, exhibit_history):
 
 def add_requested_changes(data, prices, statuses, filing_means, sources):
     """Attach the verified plan request and its filing's request average."""
-    # Retrospective source audit for the modeling sample. The filing means
-    # were already calculated using only request-time information.
+    # Check whether DFS posted the same file for different requested and
+    # approved actions. Such a file needs separate evidence of the request.
+    # The filing means were calculated earlier from proposed and prior prices.
     unverified_filings = set()
     for source in sources:
         filing = source["filing_id"]
@@ -855,7 +874,7 @@ def add_requested_changes(data, prices, statuses, filing_means, sources):
 
 # 7. Run the steps and save one table for each market.
 def main():
-    # We only read cell values, so Excel formatting warnings can be ignored.
+    # These formatting warnings do not affect the cell values read below.
     warnings.filterwarnings(
         "ignore", message=".*(Conditional Formatting|Data Validation) extension is not supported.*",
         module="openpyxl"
@@ -863,7 +882,7 @@ def main():
     sources = discover_sources(range(2024, 2028))
     print("Found", len(sources), "final rate filings for 2024–2027.")
 
-    # Find the historical sources directly, so no input CSV is needed.
+    # Find 2023 premiums on the DFS website to check 2024 renewal prices.
     baseline_sources = discover_sources([2023])
     exhibit_history = defaultdict(set)
     prior_prices = baseline_2023(baseline_sources, exhibit_history)
@@ -880,15 +899,16 @@ def main():
         index_exhibit_prices(exhibit_history, filing_plans)
         types_by_filing[source["filing_id"]] = read_plan_types(source, archive)
 
-    # Calculate filing means before selecting renewals or checking this year's
-    # approved premiums. Plans outside the eventual modeling table can contribute.
+    # Calculate each filing's average request before using current approvals
+    # to select the final rows. All comparable submitted prices can contribute.
     prices, statuses, filing_means = filing_requests(sources, naics_by_filing, exhibit_history)
     candidates = build_candidates(plans, types_by_filing)
     print("Checking both premiums for", len(candidates), "possible renewals.")
     verified = verify_renewals(candidates, sources, prior_prices)
     data = pd.DataFrame(verified)
 
-    # These checks catch missing prices, duplicate observations and incorrect targets.
+    # Check that verified records have positive prices, unique keys
+    # and the correct approved percentage change.
     if data.empty:
         raise ValueError("No verified renewals were found. Check the source files.")
     key = ["market", "benefit_year", "plan_id", "variant", "region_id"]
@@ -899,7 +919,7 @@ def main():
     calculated_change = 100 * (new_price / old_price - 1)
     assert ((data["rate_change_pct"].astype(float) - calculated_change).abs() < 0.000001).all()
 
-    # Only now merge verified versions. Region and year remain part of the key.
+    # Combine versions of a basic plan within the same insurer, market, region and year.
     data = merge_plan_versions(data)
     key = ["market", "insurer_naic", "plan_id", "rating_region", "benefit_year"]
     complete_prices = data[["prior_premium", "approved_premium", "rate_change_pct"]].notna().all(axis=1)
@@ -917,7 +937,7 @@ def main():
     print("Requested-rate verification:")
     print(data.groupby(["market", "benefit_year", "requested_status"]).size().to_string())
 
-    # This rule applies to every year. A genuine 0% request is not missing.
+    # Keep verified requests in every year, including a request of exactly 0%.
     data = data[data["requested_rate_change_pct"].notna()].copy()
     assert data["requested_status"].eq("verified").all()
     assert data[["filing_id", "filing_mean_requested_pct"]].notna().all().all()
@@ -926,7 +946,7 @@ def main():
     calculated_request = 100 * (data["proposed_premium"] / data["prior_premium"] - 1)
     assert ((data["requested_rate_change_pct"] - calculated_request).abs() < 0.000001).all()
 
-    # Export basic plan IDs; exchange/CSR and version fields stay out of the tables.
+    # Export one row per basic plan with the fields used for exploration and modeling.
     columns = [
         "benefit_year", "insurer", "insurer_naic", "plan_id", "rating_region",
         "metal_level", "product_type", "plan_design",

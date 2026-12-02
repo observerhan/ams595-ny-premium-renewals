@@ -2,92 +2,96 @@
 
 AMS595 group project at Stony Brook University.
 
-When an insurer requests larger premium increases for some plans than for others in the same filing, how much of that difference carries through to approval? We compare one regression slope per market with separate slopes for each insurer in that market. Both approaches predict the approved percentage change for each renewing adult basic plan in a rating region. Each plan–region observation has equal weight.
+We predict the approved percentage change in a renewing health plan's monthly premium. We fit separate models for the individual and small-group markets. The project compares one slope per market with a separate slope for each insurer in that market.
 
-## Run the notebooks
+A **filing** is an insurer's application to the New York Department of Financial Services (DFS) for new premiums. A filing can contain many plans and regions. The models use how much each plan's requested change differs from its filing's average request. They estimate the filing's overall approval level from earlier years.
 
-The three notebooks each read the two CSVs directly and include the saved tables and figures.
+## Open and run the notebooks
 
-| Notebook | What to look for |
+| Notebook | Contents |
 |---|---|
-| [1. Data exploration and visualization](data_exploration.ipynb) | Which plans and filings make up each market? How much do requests and approvals vary? |
-| [2. Shared slope](shared_slope.ipynb) | Estimate one slope for each market and choose how to set a filing’s expected approval level using earlier years. |
-| [3. Insurer-specific slopes](insurer_slopes.ipynb) | Give each insurer its own slope. Compare both models with the benchmark on identical observations. |
+| [Data exploration](data_exploration.ipynb) | Counts, missing values, summaries and plots of the prepared 2024–2026 data. |
+| [Shared-slope regression](shared_slope.ipynb) | One slope per market, selection of history weights, result tables, worked predictions and residual plots. |
+| [Insurer-specific regression](insurer_slopes.ipynb) | A slope for each insurer, comparison with the shared model, result tables, residual plots and errors by company. |
 
-To run locally from the repository folder:
+Each notebook reads both CSVs directly. The saved tables and plots can be viewed on GitHub. To rerun a notebook locally, open a terminal in the repository folder and install the packages below.
 
 ```bash
 python -m pip install numpy pandas matplotlib notebook
 python -m notebook
 ```
 
-Open any notebook and run its cells from top to bottom. The inputs are [individual.csv](data/individual.csv) (5,226 observations) and [small_group.csv](data/small_group.csv) (57,017 observations). [prepare_data.py](prepare_data.py) rebuilds both from the public filings.
+Open the notebook and run its cells from top to bottom. Each model notebook has a **2027 test results** section with MAE, RMSE, R-squared and mean error. The `scores()` function calculates these measures. It is called explicitly inside the evaluation loop as `model_scores = scores(future[approved], values)`.
 
-## Data and observation unit
+The inputs contain 5,226 individual observations and 57,017 small-group observations. The preparation script rebuilds both files from the public sources. [Individual data](data/individual.csv) · [Small-group data](data/small_group.csv) · [Preparation script](prepare_data.py)
 
-One row represents a renewing adult **basic plan**, identified by `market + insurer_naic + plan_id + rating_region + benefit_year`. The exported `plan_id` is the first 14 characters of the source's 16-character HIOS identifier. Market is represented by the separate CSV files. Different versions of the same basic plan are combined; different insurers, basic plans, regions and years remain separate. Plans are never combined merely because their rate changes match.
+## Understand one row
 
-The premium is the monthly price before subsidies for single-adult coverage. Small-group comparisons use the single-subscriber rate for first-quarter renewals in both years.
+One row is a renewing adult **basic plan** offered by one insurer in one market, rating region and benefit year. Its unique key is
 
-The outcome is
-
-```python
-rate_change_pct = 100 * (new_approved_premium - prior_premium) / prior_premium
+```text
+market + insurer_naic + plan_id + rating_region + benefit_year
 ```
 
-For example, $500 increasing to $550 gives an outcome of 10, meaning a 10% increase. Negative values mean a premium reduction.
+Market is identified by the CSV file. `plan_id` contains the first 14 characters of the source's 16-character HIOS plan identifier. The last two characters identify versions of the same basic plan. We combine those versions within the same insurer, market, region and year.
 
-| Column | Meaning and use |
-|---|---|
-| `rate_change_pct` | Outcome, expressed as a percentage. |
-| `requested_rate_change_pct` | Plan-level percentage change requested by the insurer before DFS's decision. A predictor, calculated from a verified proposed premium and the same prior premium used for the outcome. |
-| `filing_id` | SERFF filing identifier. Groups comparable observations when estimating the historical within-filing slope. |
-| `filing_mean_requested_pct` | Unweighted mean request over the filing’s comparable plan–region pairs with proposed and prior-year prices, available before the new decision. |
-| `prior_premium` | Previous year's comparable monthly premium in dollars. |
-| `prior_members` | Sum of enrollment across the basic plan's retained versions in that region, measured in March before the new rate decision. If any version's count is missing, the combined total is blank. Actual zeros remain zero. |
-| `rating_region` | New York rating region. Treat it as categorical. |
-| `metal_level` | Bronze, Silver, Gold, Platinum or catastrophic coverage. Treat it as categorical. |
-| `product_type` | Network arrangement such as HMO, EPO, PPO or POS. |
-| `plan_design` | Standard or nonstandard plan design. |
-| `insurer` | Company name, included to make the records easy to read. |
-| `insurer_naic` | Legal insurer identifier. Identifies the insurer across name changes for historical averages and company slopes. |
-| `plan_id` | The 14-character basic HIOS plan identifier, without the two-character version suffix. Keep it out of the predictors. |
-| `benefit_year` | Year of the new premium. Use it to split training from testing. Keep it out of the predictors. |
+Premiums are monthly prices before subsidies for single-adult coverage. Small-group plans use single-subscriber prices for January renewals in both years. Each plan–region row has equal weight in the analysis, regardless of enrollment.
 
-The new approved premium is used inside the script to calculate and check the outcome. It is omitted from the final CSVs because using it as a predictor would reveal the outcome.
-
-The script finds the 31 historical filings on the DFS 2023 final-exhibits page. It uses their premiums to check the starting prices for 2024 renewals.
-
-## Combining versions
-
-The script first matches and verifies source records at the version level, then combines versions using the observation key above. It checks that each shared field has one distinct reported value. It keeps that value without averaging premiums or percentage changes. An unresolved conflicting attribute is left missing and printed in the extraction log. `exchange_csr`, version suffixes and other version-only fields are not exported.
-
-Before checking requested-rate coverage, 14,452 individual version rows become 5,428 observations, and 86,889 small-group version rows become 57,017 observations: **62,445 observations in total**. Every group's prior premium, approved premium and outcome agrees across versions. The key remains unique after the requested-rate filtering described below.
-
-There are two unresolved `plan_design` conflicts: Oscar (`insurer_naic = 15281`), basic plan `74289NY2770015`, benefit year 2024, in New York and Long Island. In filing `OHIN-133662826`, Exhibit 23 labels version `03` Standard and the other retained versions Non-Standard; Exhibit 18 does not resolve the discrepancy. Both merged values are blank. The models can score those rows because their formulas use the requested change and filing information. All other shared attributes agree.
-
-Before requested-rate filtering, the combined enrollment total is missing for 512 individual and 16,594 small-group observations. These include 125 and 339 groups, respectively, where only some versions have missing enrollment; their known partial sums are not treated as complete totals. The 2,249 individual and 33,307 small-group groups with complete counts summing to zero remain zero. Enrollment values are unchanged for retained rows. Enrollment is used for descriptive summaries. Neither regression requires an enrollment value.
-
-## Requested premium changes
-
-The requested predictor is calculated as
+The outcome and requested change use the same previous premium.
 
 ```python
+rate_change_pct = 100 * (approved_premium / prior_premium - 1)
 requested_rate_change_pct = 100 * (proposed_premium / prior_premium - 1)
 ```
 
-The proposed premium comes from the official **Proposed Rates** link for the filing. Matching uses filing ID, market, insurer NAIC, 14-character basic plan ID, rating region and benefit year. The insurer NAIC comes from the verified Exhibit 23 records in that same filing; company names are checked against the source listing. Rate-table HIOS issuer IDs are checked against plan-ID prefixes. We read the same January single-subscriber coverage used for the approved outcome: the Individual Rate column for family-tier tables, or age 40 for age-based tables. Non-January sheets are excluded. Proposed workbooks use several sheet names, so the parser checks their headings and effective dates instead of relying on the name "Rate Table."
+For example, a previous price of $500, a proposed price of $560 and an approved price of $540 give a 12% requested increase and an 8% approved increase. Their difference is 4 percentage points. A negative change means the premium decreased.
 
-Only a single verified plan-level proposed price is accepted. Missing, conflicting and unverified requests are removed in **all four years**, before either CSV is exported. Requested changes are never imputed, interpolated or replaced with a filing-wide average, and there is no missing-request predictor. Genuine 0% requests and negative requests are retained; a 0% request does not force the approved outcome or model prediction to zero.
+| Column | Meaning and current use |
+|---|---|
+| `rate_change_pct` | Approved percentage change. This is the outcome to predict. |
+| `requested_rate_change_pct` | Verified plan-level requested percentage change. Used to calculate the plan's difference from its filing average. |
+| `filing_id` | SERFF application ID. Groups plans from the same filing when calculating training differences. |
+| `filing_mean_requested_pct` | Average requested change across comparable proposed plan–region prices in the filing, calculated before using the new approval decision. |
+| `insurer_naic` | Legal insurer code. Used to calculate company histories and company slopes across name changes. |
+| `insurer` | Company name for reading and summarizing the data. |
+| `benefit_year` | Year of the new premium. Used to select training and evaluation rows. |
+| `plan_id` | The 14-character basic plan ID. Used to identify and match observations. |
+| `rating_region` | New York region where the plan is offered. Used to identify rows and describe regional differences. |
+| `metal_level` | Bronze, Silver, Gold, Platinum or catastrophic coverage. Used in data exploration. |
+| `product_type` | Network arrangement, such as HMO, EPO, PPO or POS. Kept as a plan description. |
+| `plan_design` | Standard or nonstandard design. Kept as a plan description. |
+| `prior_premium` | Previous comparable monthly premium in dollars. Used to calculate both percentage changes. |
+| `prior_members` | Enrollment summed across the plan's retained versions in that region. Used in data exploration. |
 
-Three source issues have documented checks:
+The current regressions use requested changes, filing averages and insurer history. Year and plan ID determine the data split and observation identity. Enrollment, metal level, region, product type and plan design describe the sample. The approved premium is used to calculate and verify the outcome inside the script, then omitted from the exported tables.
 
-- **Fidelis 2026, `CECO-134513476`:** the posted proposed and approved downloads were identical. The script independently checks all 124 relevant proposed plan–region prices against the original [rate application](https://myportal.dfs.ny.gov/documents/538523/45010862/NYQHC_IND_BOTHX_CECO-134513476_Application), PDF pages 43 and 171. Its cover records submission on May 15, 2025 and generation on May 28 while the filing was Assigned, before the [August 29 DFS rate decisions](https://myportal.dfs.ny.gov/web/prior-approval/ind-and-sg-medical/summary-of-2026-requested-rate-actions). The checks include filing identity, NAIC, market and January coverage. A posted price is used only when it exactly matches the independently submitted price.
-- **Highmark small group 2024, `HLTH-133667407`:** the proposed workbook puts legal insurer NAIC `55204` in its HIOS issuer header. The [pre-approval application](https://myportal.dfs.ny.gov/documents/538523/30694419/Highmark_SG_OFFX_HLTH-133667407_Application.pdf), pages 1–2, 76 and 88, establishes the filing, NAIC and HIOS issuers `49526` and `36346`. The script verifies those fields before allowing this specific header correction. Prices still come from the official proposed workbook; this is an identity correction, not an inferred premium.
+## Combine versions of each basic plan
 
-- **CDPHP small group 2024, `CAPD-133641927`:** four proposed workbook sheets all say January but contain different quarterly prices. The original [May 2023 application](https://myportal.dfs.ny.gov/documents/538523/30694419/CDPHP_SG_BOTHX_CAPD-133641927_Application.pdf) explicitly identifies first-quarter employee-only premiums. The script pairs the plan IDs on PDF pages 114–115 with the regional premiums on pages 122–123 using their printed row positions, after checking the filing, submission date, NAIC and first-quarter instructions. A conflicting workbook price is accepted only when it exactly matches the independent first-quarter amount; all 160 affected retained groups are resolved this way.
+The script matches plans and checks prices at the version level first. It then groups versions using the key above. Each shared field must have one distinct reported value. That value is kept. A field with unresolved conflicting values is left missing and reported in the extraction log. Premiums and percentage changes are never averaged across conflicting versions.
 
-Requested-rate coverage is checked separately for each market and year:
+Enrollment is summed only when every version has a reported count. If any count is missing, the combined enrollment remains missing. A complete set of reported counts that sums to zero remains zero. The current model formulas can predict rows with missing enrollment or plan design because those fields are used for description.
+
+Before filtering for verified requests, 14,452 individual version rows become 5,428 basic-plan rows. The 86,889 small-group version rows become 57,017 basic-plan rows. That gives 62,445 rows in total. Every group's previous premium, approved premium and approved percentage change agrees across versions. The final keys are unique.
+
+There are two unresolved `plan_design` conflicts in the individual data. Both concern Oscar, NAIC `15281`, plan `74289NY2770015`, in 2024, in New York and Long Island. In filing `OHIN-133662826`, Exhibit 23 labels version `03` Standard and the other retained versions Non-Standard. Exhibit 18 does not resolve the difference, so both combined values are blank. All other shared attributes agree.
+
+Before request filtering, enrollment is missing for 512 individual and 16,594 small-group rows. In 125 and 339 of those groups, respectively, only some versions have missing counts. Their known partial sums are left missing as combined totals. Complete counts sum to zero for 2,249 individual and 33,307 small-group rows. Version suffixes and `exchange_csr` are omitted from the final tables.
+
+## Verify the proposed prices
+
+Proposed premiums come from the official **Proposed Rates** link for each filing. Matching uses filing ID, market, insurer NAIC, 14-character basic plan ID, rating region and benefit year. The filing's Exhibit 23 supplies its NAIC code. The parser also checks the HIOS issuer code against the first five characters of the plan ID.
+
+The coverage must match the approved-rate calculation. We read January single-subscriber prices from the Individual Rate column of family-tier tables, or age 40 in age-based tables. The parser checks headings and effective dates because worksheet names vary.
+
+Each retained row must have one verified proposed price. Rows with missing, conflicting or unverified requests are dropped in every year before export. Verified zero and negative requested changes are retained. No plan-level request is filled by imputation, interpolation or a filing-wide average.
+
+The following source problems need additional checks.
+
+- **Fidelis 2026, `CECO-134513476`.** The proposed and approved downloads were identical. The script checks all 124 relevant proposed plan–region prices against PDF pages 43 and 171 of the original application. The cover records submission on May 15, 2025 and generation on May 28, while the filing was Assigned. Both dates precede the August 29 rate decisions. The script also checks the filing ID, NAIC, market and January coverage. It accepts a posted price only when it matches the independently submitted price exactly. [Application](https://myportal.dfs.ny.gov/documents/538523/45010862/NYQHC_IND_BOTHX_CECO-134513476_Application) · [DFS decisions](https://myportal.dfs.ny.gov/web/prior-approval/ind-and-sg-medical/summary-of-2026-requested-rate-actions)
+- **Highmark small group 2024, `HLTH-133667407`.** The proposed workbook puts NAIC `55204` in the HIOS issuer field. PDF pages 1–2, 76 and 88 of the application establish the filing, NAIC and HIOS issuers `49526` and `36346`. The script verifies those fields before accepting this specific header correction. Proposed prices still come from the official proposed workbook. [Application](https://myportal.dfs.ny.gov/documents/538523/30694419/Highmark_SG_OFFX_HLTH-133667407_Application.pdf)
+- **CDPHP small group 2024, `CAPD-133641927`.** Four proposed workbook sheets all say January but contain different quarterly prices. The May 2023 application identifies first-quarter employee-only premiums. The script matches plan IDs on PDF pages 114–115 to prices on pages 122–123 by their printed row positions. It checks the filing, date, NAIC and first-quarter instructions, then requires the workbook price to match that independent amount. This resolves all 160 affected retained groups. [Application](https://myportal.dfs.ny.gov/documents/538523/30694419/CDPHP_SG_BOTHX_CAPD-133641927_Application.pdf)
+
+## Check the exported row counts
 
 | Market | Benefit year | Before request filter | Dropped | Retained |
 |---|---:|---:|---:|---:|
@@ -101,88 +105,117 @@ Requested-rate coverage is checked separately for each market and year:
 | Small group | 2027 | 15,236 | 0 | 15,236 |
 | **Total** | | **62,445** | **202** | **62,243** |
 
-The remaining gaps are all in the individual market. The 2025 and 2027 Aetna posted proposed workbooks have the wrong effective years, leaving 64 rows unverified in each year. Highmark's proposed files omit 24 relevant plan–region prices in 2024 and 48 in 2026; Independent Health omits two relevant Buffalo prices in 2026. Those rows are excluded without substituting other rates or carrying a request from another year. The retained data contains 76 negative requested changes for individual plans and 276 for small-group plans. There are no exact 0% requests in these retained sources; a focused check confirms the filtering rule would retain a genuine zero.
+All remaining request gaps are in the individual market. Aetna's posted proposed workbooks have the wrong effective years in 2025 and 2027, leaving 64 unverified rows in each year. Highmark omits 24 relevant prices in 2024 and 48 in 2026. Independent Health omits two Buffalo prices in 2026. Those rows are excluded.
 
-## Comparing the regressions
+The retained data has 76 negative requests for individual plans and 276 for small groups. There are no exact 0% requests in these sources. The filtering rule keeps any verified zero because it checks for missing values.
 
-Both models make a plan-level prediction in percentage points:
+## Understand the prediction
+
+Both regressions use this formula.
 
 ```text
 predicted approved change = historical starting level
                           + slope × (plan request − filing mean request)
 ```
 
-**Estimating the slope.** In each completed training filing we subtract the mean plan request from each request and the mean approved change from each approval. Least squares through the origin on these paired differences measures how much of a one-point difference in request carries through to approval. Notebook 2 pools the training filings in each market. Notebook 3 fits the same calculation separately for each insurer within its market. An insurer with no training history or with less than 0.01 percentage points of root-mean-square within-filing request variation uses the shared slope. The calculation uses the slope as fitted, including values above 1.
+To estimate the **slope**, we subtract each completed training filing's average request from its plan requests. We also subtract its average approval from its plan approvals. We fit a line through zero to those two sets of differences. The shared model fits one slope per market. The insurer model fits a slope using each insurer's own earlier filings.
 
-**Forecasting a new filing.** Subtract the pre-decision `filing_mean_requested_pct` from the plan’s request. The script calculates this mean using all verifiable proposed plan–region prices with a single comparable prior-year premium in final Exhibit 23. It matches the same basic plan, insurer, market and region across the two years. This allows each plan–region pair to contribute once even when it has several versions. Eligibility for this mean uses information available when the proposal is submitted. The pre-decision filing mean can differ from the mean of the rows ultimately retained for evaluation. The prediction formula uses the unweighted mean supplied with the CSV. For a future filing with no comparable pairs, the extraction uses the filing’s published requested action as its reference. None of the 101 filings in these two model datasets needed that fallback.
+For example, a slope of 0.9 means that a plan requesting 1 percentage point more than its filing average is predicted to receive an approval 0.9 points above the estimated filing approval level. The fitted slopes are used directly, including values above 1.
 
-**Setting the starting level.** We tested giving the insurer’s own history a weight of 0%, 50% or 100%, with the balance from the market’s history. The market average uses all earlier training rows. Each insurer’s history is the average of its annual means, giving each observed year equal weight. An insurer new to the training sample starts at the market average. For each market we chose the weight giving the shared-slope model the lowest average MAE over two validation years, giving each year equal weight. Both slope models use that same choice. Individual plans use equal weights on insurer and market history. Small-group plans use market history.
+To estimate the **starting level**, we combine the market's and insurer's earlier approvals. The market average weights each training row equally. The insurer average first averages within each year, then gives each of the insurer's observed years equal weight. A new insurer uses the market average.
 
-| Prediction year | Years available for fitting | Purpose |
+Both notebooks calculate the best insurer-history weight from 0, 0.5 and 1. They fit on 2024 to predict 2025, then fit on 2024–2025 to predict 2026. The weight with the smallest average yearly MAE is selected. The current data selects 0.5 for individual plans and 0 for small groups. Both slope models use these choices.
+
+For example, suppose the starting level is 10%, the slope is 0.9, and a plan requests 3 points more than its filing average. The prediction is 10 + 0.9 × 3 = 12.7%.
+
+An insurer's slope is unreliable when its requests barely vary within its filings. If `sqrt(mean(x ** 2))` for those request differences is below 0.01 percentage points, we use the shared slope. The same applies to an insurer with no training data. The cutoff is a fixed project choice. The insurer notebook lists the affected rows and companies. Every insurer evaluated in 2027 has enough training variation to fit its own slope.
+
+## Calculate the filing mean available before approval
+
+For a new prediction, `filing_mean_requested_pct` uses verified proposed prices and a single matching previous-year price from final Exhibit 23. Matching uses the same basic plan ID, insurer, market and region. Each comparable plan–region price contributes once, even when the source has several versions.
+
+The mean is calculated before current approvals determine which rows enter the modeling sample. As a result, it can include plans later excluded from the sample and can differ from the mean of the retained rows. During slope fitting, both training differences use the same retained rows in each historical filing.
+
+If a future filing has no matching prior prices, the script uses its published requested action as the filing reference. This does not supply missing plan-level requests. None of the 101 retained filings requires this option.
+
+## Read the model results
+
+| Evaluation year | Years used to fit slopes and histories | Use |
 |---|---|---|
-| 2025 | 2024 | Validation |
-| 2026 | 2024–2025 | Validation |
+| 2025 | 2024 | Validation for choosing history weights |
+| 2026 | 2024–2025 | Validation for choosing history weights |
 | 2027 | 2024–2026 | Later-year comparison |
 
-Each score compares predictions with the observed approved changes, using the same rows for all three methods. The **benchmark** always predicts the mean of that market’s earlier training outcomes. MAE is average absolute error in percentage points. RMSE gives extra weight to large errors. Test R² compares squared error to predictions using the observed test mean. The 2027 comparison covers 1,175 individual rows and 15,236 small-group rows. This year had already been examined during earlier project work, so these scores are retrospective. Repeated plans share filings and many insurers have at most three years of training history.
+The 2025 and 2026 scores reflect the same years used to choose the history weights. The 2027 outcomes are used for evaluation after fitting on 2024–2026. Earlier project work had already examined 2027, so its results are a retrospective comparison.
 
-## Model comparison
+The baseline predicts the mean of the earlier training outcomes in each market. All methods use the same evaluation rows. The 2027 sample has 1,175 individual observations and 15,236 small-group observations, from 13 and 11 filings respectively.
 
-| 2027 market | Method | MAE (points) | RMSE (points) | R² |
-|---|---|---:|---:|---:|
-| Individual | Historical market mean | 6.781 | 9.800 | −0.310 |
-| Individual | Shared slope | 4.695 | 7.143 | 0.304 |
-| Individual | Insurer-specific slopes | 4.670 | 7.137 | 0.305 |
-| Small group | Historical market mean | 4.264 | 5.285 | −0.089 |
-| Small group | Shared slope | 3.853 | 4.766 | 0.114 |
-| Small group | Insurer-specific slopes | 3.853 | 4.765 | 0.114 |
+| Measure | Meaning |
+|---|---|
+| MAE | Mean absolute error, in percentage points. Smaller is better. |
+| RMSE | Root mean squared error, in percentage points. Large errors have more influence than in MAE. Smaller is better. |
+| R-squared | 1 minus the model's squared error divided by the squared error from using the evaluation year's actual mean. A value of 1 is perfect, 0 matches that reference, and a negative value has greater squared error. |
+| Mean error | Mean of actual minus predicted, in percentage points. Negative means overprediction on average. Positive means underprediction on average. |
 
-The shared slope reduced 2027 MAE by **30.8% for individual plans** and **9.6% for small-group plans** relative to the benchmark. Giving each insurer its own slope reduced individual MAE by another 0.024 percentage points. In the small-group market the two MAEs differed by less than 0.001 points. Neither 2027 market needed a fallback for an unseen insurer or a weakly identified insurer slope.
+The evaluation-year mean in R-squared differs from the training mean used by the forecasting baseline. This is why the baseline's test R-squared can be negative.
 
-We use the shared slope as the main project model. It gives nearly the same prediction accuracy with one slope per market, and it also beat the benchmark in both earlier validation years for both markets. The insurer-specific slopes offer a way to describe company differences. The comparisons give limited evidence that those differences improve next-year forecasts. The earlier multiple regression used the absolute request and plan characteristics. On the same 2027 rows, its MAE was 6.478 points for individual plans and 5.252 for small groups. [Earlier regression and saved results](https://github.com/observerhan/ams595-ny-premium-renewals/blob/ca104ca2a9ce89d9230c179788ecf452dd184112/analysis.ipynb)
+| 2027 market | Method | MAE (points) | RMSE (points) | R-squared | Mean error (points) |
+|---|---|---:|---:|---:|---:|
+| Individual | Historical market mean | 6.781 | 9.800 | −0.310 | −4.770 |
+| Individual | Shared slope | 4.695 | 7.143 | 0.304 | −4.664 |
+| Individual | Insurer-specific slopes | 4.670 | 7.137 | 0.305 | −4.664 |
+| Small group | Historical market mean | 4.264 | 5.285 | −0.089 | −1.514 |
+| Small group | Shared slope | 3.853 | 4.766 | 0.114 | −1.502 |
+| Small group | Insurer-specific slopes | 3.853 | 4.765 | 0.114 | −1.502 |
 
-## Running the extraction
+The shared slope reduces 2027 MAE by 30.8% for individual plans and 9.6% for small groups relative to the baseline. Insurer-specific slopes reduce individual MAE by a further 0.024 points. Their small-group improvement is less than 0.001 points. The shared slope gives nearly the same accuracy with fewer coefficients, so it is the main project model.
 
-To rebuild the two CSVs, use Python 3.11 or later and install the following packages.
+Both individual models predict an average approved increase of 12.22%, compared with the observed 7.55%. Their negative mean errors show the overprediction seen in the residual plots. Changing the slope adjusts differences among plans, while both models use the same estimate of a filing's approval level. A filing whose approval level differs from its history can therefore have many errors in the same direction.
+
+The earlier multiple regression used the absolute request and plan characteristics. Its 2027 MAE on the same rows was 6.478 for individual plans and 5.252 for small groups. [Earlier model and saved results](https://github.com/observerhan/ams595-ny-premium-renewals/blob/ca104ca2a9ce89d9230c179788ecf452dd184112/analysis.ipynb)
+
+## Rebuild the CSVs
+
+Use Python 3.11 or later and install the following packages.
 
 ```bash
 python -m pip install pandas openpyxl xlrd lxml pypdf
 ```
 
-Run this command from the repository folder. It creates the data folder if needed and writes `data/individual.csv` and `data/small_group.csv`. Running it again replaces those two files.
+Run the script from the repository folder.
 
 ```bash
 python prepare_data.py
 ```
 
-The script prints progress, conflicting shared attributes, counts before and after combining versions, requested-rate coverage before/dropped/retained for each market and year, and final dataset counts. Downloads are saved in a neighboring folder called `ams595_downloads` and reused on later runs. Change `DOWNLOAD_DIR` near the beginning of the script to choose another location. A first run downloads several hundred megabytes and can take several minutes.
+It creates `data/individual.csv` and `data/small_group.csv`. Running it again replaces both files. It prints the price-check results, conflicting attributes, version-combination counts, requested-rate coverage and final row counts.
 
-## Data sources
+Downloads are stored in the neighboring `ams595_downloads` folder and reused. Change `DOWNLOAD_DIR` near the beginning of the script to choose another location. A first run downloads several hundred megabytes and can take several minutes.
 
-The New York Department of Financial Services (DFS) publishes the final exhibits and approved rate files. Exhibit 18 provides plan type and renewal status. Exhibit 23 provides the plan IDs, metal levels, regional premiums and March enrollment. Separate approved-rate files are used to check the prices.
+## Source documents and price checks
 
-| Benefit year | Final exhibits | Approved rates and filing information |
+DFS Exhibit 18 supplies network type and renewal status. Exhibit 23 supplies plan IDs, metal levels, regional premiums and March enrollment. Separate approved-rate files check the prices. The 31 filings on the 2023 final-exhibits page provide previous prices for 2024 renewals.
+
+| Benefit year | Final exhibits | Rates and filing information |
 |---|---|---|
-| 2023 | [Final exhibits](https://myportal.dfs.ny.gov/web/prior-approval/2023-final-exhibits) | Starting premiums for the 2024 renewals |
+| 2023 | [Final exhibits](https://myportal.dfs.ny.gov/web/prior-approval/2023-final-exhibits) | Previous prices for 2024 renewals |
 | 2024 | [Final exhibits](https://myportal.dfs.ny.gov/web/prior-approval/2024-final-exhibits) | [Filing information](https://myportal.dfs.ny.gov/web/prior-approval/ind-and-sg-medical/additional-information-2024) |
 | 2025 | [Final exhibits](https://myportal.dfs.ny.gov/web/prior-approval/2025-final-exhibits) | [Filing information](https://myportal.dfs.ny.gov/web/prior-approval/ind-and-sg-medical/additional-information-2025) |
 | 2026 | [Final exhibits](https://myportal.dfs.ny.gov/web/prior-approval/2026-final-exhibits) | [Filing information](https://myportal.dfs.ny.gov/web/prior-approval/ind-and-sg-medical/additional-information-2026) |
 | 2027 | [Final exhibits](https://myportal.dfs.ny.gov/web/prior-approval/2027-final-exhibits) | [Filing information](https://myportal.dfs.ny.gov/web/prior-approval/ind-and-sg-medical/additional-information-2027) |
 
-DFS's instructions explain the fields and premium basis. CMS publishes an independent New York marketplace dataset used to resolve the specific 2026 price discrepancies below. [DFS filing instructions](https://www.dfs.ny.gov/system/files/documents/2025/04/2026-instruct-filing-premium-rates.pdf) · [CMS public-use data](https://www.cms.gov/marketplace/resources/data/state-based-public-use-files) · [CMS 2026 New York file](https://www.cms.gov/files/zip/newyorksbepuf2026.zip)
+DFS's instructions explain the fields and coverage. CMS publishes an independent New York marketplace dataset used for the 2026 checks below. [DFS instructions](https://www.dfs.ny.gov/system/files/documents/2025/04/2026-instruct-filing-premium-rates.pdf) · [CMS public-use data](https://www.cms.gov/marketplace/resources/data/state-based-public-use-files) · [CMS 2026 New York file](https://www.cms.gov/files/zip/newyorksbepuf2026.zip)
 
-## Cleaning and source issues
+The script keeps continuing adult plans with positive previous and approved premiums. It excludes new plans, child-only plans and uncertain replacements. It removes repeated rows and excludes conflicting duplicate records. Price comparisons allow a one-cent rounding difference.
 
-The script keeps continuing adult plans with positive premiums in both years. It excludes new plans, child-only plans and uncertain replacements. It removes exact duplicates and excludes conflicting duplicate records. The approved-price check allows a one-cent rounding difference.
+Several approved-price issues also need specific evidence.
 
-A few source issues require explicit handling in the script.
+- Some filings repeat an old previous-plan ID. The script corrects the match only when the plan, region, characteristics and previous price confirm continuation. This resolves 248 previous-ID matches.
+- For Fidelis, CMS confirms the final-exhibit prices used for 453 outcomes in 2026 and 360 previous premiums in 2027. This resolves the incorrect approved-price download described earlier.
+- CMS confirms 28 MetroPlus prices for 2026. Three 2027 MetroPlus/UHC filings have small differences between the exhibit and approved-rate file. The checks require continuing plan IDs, agreement among versions and a percentage change within DFS's published range.
+- Anthem's 2027 small-group Exhibit 18 workbook is encrypted. The script reads its plan type and status from the same exhibit printed in the public application. Approved prices come from the rate file.
+- Other corrections need agreement with a neighboring filing. The 2027 test data is excluded from later-year checks used to select training rows.
 
-- Some filings repeat an old predecessor ID. A correction requires evidence that the exact plan, region, characteristics and premium existed in the previous year. These checks corrected 248 prior-ID matches.
-- The 2026 Fidelis files posted as proposed and approved were identical, despite different requested and approved increases. CMS confirms the final-exhibit premiums used for 453 outcomes in 2026 and 360 prior premiums in 2027.
-- CMS confirms 28 MetroPlus prices for 2026. Three 2027 MetroPlus/UHC filings have small exhibit/template differences resolved using the approved template, unchanged plan IDs, variant consistency and the published DFS approval range.
-- Anthem's 2027 small-group Exhibit 18 workbook is encrypted. The script reads plan type and status from the same exhibit printed in its public application. Premiums come from the approved-rate file.
-- Other price corrections require agreement with an adjacent filing. A 2027 filing is never used to correct a training-year row.
+Before combining versions, 101,705 possible plan-region renewals are checked. Of these, 101,341 pass the approved-price checks and 364 remain unresolved. Before request filtering, the verified records cover 103 of 106 filings from 2024–2027, including all 25 filings in 2027. The verified versions become 62,445 basic-plan rows, then 62,243 remain after request filtering. The source-correction counts above refer to version records before combination.
 
-At the source-version level, 101,705 candidate plan-region renewals are checked: 101,341 pass the approved-price checks and 364 remain unresolved. Before requested-rate filtering, these records represent 103 of 106 filings across 2024–2027 and all 25 filings in the 2027 test year. The verified versions are combined into 62,445 basic-plan observations, then filtered for verified requested changes. Source-issue counts in the preceding bullets refer to version records before this combination.
-
-The script handles these checks internally. Workbook names, local cache paths and verification labels are omitted from the model tables. Plan design and network type generally come from final filings. A live forecast should use the design information available when the insurer submits its request.
+Workbook names, local download paths and internal verification labels are used inside the script. The CSVs contain the final analysis columns. Plan design and network type generally come from final filings. An analysis that uses those characteristics for a live prediction would need their values as known when the request was submitted.
