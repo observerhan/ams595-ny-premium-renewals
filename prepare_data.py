@@ -1,4 +1,4 @@
-"""Prepare plan-level renewal data for the AMS595 insurance project."""
+"""Prepare basic-plan renewal data for the AMS595 insurance project."""
 
 from collections import defaultdict
 from datetime import date
@@ -580,7 +580,49 @@ def verify_renewals(rows, sources, prior_prices):
     return verified
 
 
-# 5. Run the steps and save one table for each market.
+# 5. Combine versions after checking their premiums individually.
+def merge_plan_versions(data):
+    """Keep one row per basic plan, insurer, market, region and benefit year."""
+    data = data.copy()
+    version_key = ["market", "insurer_naic", "plan_id", "rating_region", "benefit_year"]
+    assert not data.duplicated(version_key).any(), "A version would be counted twice."
+    assert data["plan_id"].str.fullmatch(r"\d{5}NY\d{9}").all()
+    data["plan_id"] = data["plan_id"].str[:14]
+    for column in ["prior_members", "prior_premium", "approved_premium", "rate_change_pct"]:
+        data[column] = pd.to_numeric(data[column], errors="coerce")
+
+    key = ["market", "insurer_naic", "plan_id", "rating_region", "benefit_year"]
+    shared = ["insurer", "metal_level", "product_type", "plan_design",
+              "prior_premium", "approved_premium", "rate_change_pct"]
+    combined = []
+    conflicts = 0
+    for group_key, versions in data.groupby(key, sort=True, dropna=False):
+        row = dict(zip(key, group_key))
+        # A known partial sum is not the total. Any missing version makes it unknown.
+        members = versions["prior_members"]
+        row["prior_members"] = members.sum() if members.notna().all() else float("nan")
+
+        for column in shared:
+            values = versions[column].replace("", pd.NA).dropna().unique()
+            if len(values) == 1:
+                row[column] = values[0]  # The only distinct reported value.
+            else:
+                row[column] = float("nan")
+                if len(values) > 1:
+                    conflicts += 1
+                    print("Conflicting", column, "left missing:", group_key, list(values))
+        combined.append(row)
+
+    result = pd.DataFrame(combined)
+    # Nullable integers write known counts as integers and unknown counts as blanks.
+    result["prior_members"] = result["prior_members"].astype("Int64")
+    assert not result.duplicated(key).any()
+    print("Combined", len(data), "version rows into", len(result), "basic-plan observations.")
+    print("Shared-field conflicts left missing:", conflicts)
+    return result
+
+
+# 6. Run the steps and save one table for each market.
 def main():
     # We only read cell values, so Excel formatting warnings can be ignored.
     warnings.filterwarnings(
@@ -618,19 +660,27 @@ def main():
     calculated_change = 100 * (new_price / old_price - 1)
     assert ((data["rate_change_pct"].astype(float) - calculated_change).abs() < 0.000001).all()
 
-    # Export the predictors, outcome and identifiers used in the analysis.
+    # Only now merge verified versions. Region and year remain part of the key.
+    data = merge_plan_versions(data)
+    key = ["market", "insurer_naic", "plan_id", "rating_region", "benefit_year"]
+    complete_prices = data[["prior_premium", "approved_premium", "rate_change_pct"]].notna().all(axis=1)
+    checked = data[complete_prices]
+    calculated_change = 100 * (checked["approved_premium"] / checked["prior_premium"] - 1)
+    assert ((checked["rate_change_pct"] - calculated_change).abs() < 0.000001).all()
+
+    # Export basic plan IDs; exchange/CSR and version fields stay out of the tables.
     columns = [
         "benefit_year", "insurer", "insurer_naic", "plan_id", "rating_region",
-        "metal_level", "product_type", "plan_design", "exchange_csr",
+        "metal_level", "product_type", "plan_design",
         "prior_members", "prior_premium", "rate_change_pct"
     ]
     DATA_DIR.mkdir(exist_ok=True)
     for market in ["individual", "small_group"]:
         table = data[data["market"] == market].sort_values(key)
-        assert not table.duplicated(["benefit_year", "plan_id", "rating_region"]).any()
+        assert not table.duplicated(key).any()
         table[columns].to_csv(DATA_DIR / (market + ".csv"), index=False)
         print(market, "saved:", len(table), "rows")
-        print(table.groupby(["benefit_year", "split"]).size())
+        print(table.groupby("benefit_year").size())
     print("Excluded", len(candidates) - len(verified), "unresolved price comparisons.")
 
 
