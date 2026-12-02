@@ -139,12 +139,22 @@ def discover_sources(years):
     return sources
 
 
-def baseline_2023(sources):
+def index_exhibit_prices(history, plans):
+    """Collect final adult premiums once per basic plan and region in each year."""
+    for plan in plans:
+        for region, _, current, _ in plan["regions"]:
+            if current is not None and current > 0:
+                key = (plan["year"], plan["market"], plan["insurer_naic"], plan["plan_id"][:14], region)
+                history[key].add(current)
+
+
+def baseline_2023(sources, exhibit_history):
     """Index 2023 adult premiums so we can check the 2024 starting premium."""
     prices = defaultdict(dict)
     for source in sources:
         source = dict(source, year=2023)
         plans = read_exhibit23(source, download(source["source_url"]))
+        index_exhibit_prices(exhibit_history, plans)
         for plan in plans:
             for region, _, current, _ in plan["regions"]:
                 if current is not None and current > 0:
@@ -749,45 +759,35 @@ def highmark_2024_issuer_aliases(application_content):
     return {}
 
 
-def add_requested_changes(data, sources):
-    """Match official Proposed Rates within each verified filing and insurer."""
+def filing_requests(sources, naics_by_filing, exhibit_history):
+    """Read proposed rates and calculate the request average for each filing."""
     prices = {}
     statuses = {}
+    filing_means = {}
     for source in sources:
         filing, year, market = source["filing_id"], source["year"], source["market"]
-        filing_rows = data[data["filing_id"] == filing]
-        if filing_rows.empty:
-            continue
-        naics = filing_rows["insurer_naic"].dropna().unique()
-        # NAIC comes from Exhibit 23 in this filing, not from a company-name guess.
-        context_matches = (len(naics) == 1
-                           and filing_rows["benefit_year"].eq(year).all()
-                           and filing_rows["market"].eq(market).all()
-                           and filing_rows["insurer"].eq(source["insurer"]).all()
-                           and filing in source["proposed_url"])
-        if not context_matches:
+        # The filing's Exhibit 23 identifies its legal insurer. All source rows
+        # in that exhibit carry the same filing, market, year and company name.
+        naics = naics_by_filing[filing]
+        if len(naics) != 1 or filing not in source["proposed_url"]:
             print("Unverified proposed-rate filing identity:", filing)
             continue
-        prefix = (filing, market, str(naics[0]), year)
+        naic = next(iter(naics))
+        prefix = (filing, market, naic, year)
         print("Reading proposed rates:", year, market, filing)
         content = download(source["proposed_url"])
         aliases = {}
-        if filing == "HLTH-133667407" and market == "small_group" and year == 2024 and str(naics[0]) == "55204":
+        if filing == "HLTH-133667407" and market == "small_group" and year == 2024 and naic == "55204":
             aliases = highmark_2024_issuer_aliases(download(source["application_url"]))
         proposed = read_rate_template(content, year, check_issuer=True, issuer_aliases=aliases)
 
-        # A contradictory duplicate download is not proof of a pre-decision request.
-        duplicated = content == download(source["approved_url"])
-        different_actions = source["requested_filing_change_pct"] != source["approved_filing_change_pct"]
-        if duplicated and different_actions and filing != FIDELIS_2026:
-            print("Unverified identical proposed/approved downloads:", filing)
-            continue
         confirmation = None
         if filing == FIDELIS_2026:
             confirmation = fidelis_requested_confirmation(download(source["application_url"]))
-        elif filing == "CAPD-133641927" and market == "small_group" and year == 2024 and str(naics[0]) == "95491":
+        elif filing == "CAPD-133641927" and market == "small_group" and year == 2024 and naic == "95491":
             confirmation = cdphp_2024_requested_prices(download(source["application_url"]))
 
+        changes = []
         for (plan, region), amounts in proposed.items():
             key = prefix + (plan, region)
             price = only_price(amounts)
@@ -803,6 +803,35 @@ def add_requested_changes(data, sources):
             else:
                 prices[key] = price
                 statuses[key] = "verified"
+                # One entry per proposed basic plan and region. Match against
+                # last year's final Exhibit 23, which was known before this filing.
+                old_key = (year - 1, market, naic, plan, region)
+                previous = only_price(exhibit_history.get(old_key, set()))
+                if previous is not None:
+                    changes.append(100 * (price / previous - 1))
+
+        if changes:
+            filing_means[prefix] = float(sum(changes) / len(changes))
+        else:
+            # A filing without any matching prior prices can still supply its
+            # own published requested percentage as a filing-level reference.
+            filing_means[prefix] = source["requested_filing_change_pct"]
+            print("No same-ID prior prices; using the filing's requested action:", filing)
+    return prices, statuses, filing_means
+
+
+def add_requested_changes(data, prices, statuses, filing_means, sources):
+    """Attach the verified plan request and its filing's request average."""
+    # Retrospective source audit for the modeling sample. The filing means
+    # were already calculated using only request-time information.
+    unverified_filings = set()
+    for source in sources:
+        filing = source["filing_id"]
+        if (filing != FIDELIS_2026
+                and source["requested_filing_change_pct"] != source["approved_filing_change_pct"]
+                and download(source["proposed_url"]) == download(source["approved_url"])):
+            print("Unverified identical proposed/approved downloads:", filing)
+            unverified_filings.add(filing)
 
     regions = {name: number for number, name in REGIONS.items()}
     records = []
@@ -814,7 +843,10 @@ def add_requested_changes(data, sources):
         row["requested_status"] = statuses.get(key, "missing_or_unverified")
         row["proposed_premium"] = float("nan")
         row["requested_rate_change_pct"] = float("nan")
-        if proposed is not None and prior is not None:
+        row["filing_mean_requested_pct"] = filing_means.get(key[:4], float("nan"))
+        if row["filing_id"] in unverified_filings:
+            row["requested_status"] = "unverified"
+        elif proposed is not None and prior is not None:
             row["proposed_premium"] = float(proposed)
             row["requested_rate_change_pct"] = float(f"{100 * (proposed / prior - 1):.6f}")
         records.append(row)
@@ -833,16 +865,24 @@ def main():
 
     # Find the historical sources directly, so no input CSV is needed.
     baseline_sources = discover_sources([2023])
-    prior_prices = baseline_2023(baseline_sources)
+    exhibit_history = defaultdict(set)
+    prior_prices = baseline_2023(baseline_sources, exhibit_history)
 
     plans = []
     types_by_filing = {}
+    naics_by_filing = {}
     for index, source in enumerate(sources, start=1):
         print("Reading filing", index, "of", len(sources), source["filing_id"])
         archive = download(source["source_url"])
-        plans.extend(read_exhibit23(source, archive))
+        filing_plans = read_exhibit23(source, archive)
+        plans.extend(filing_plans)
+        naics_by_filing[source["filing_id"]] = {plan["insurer_naic"] for plan in filing_plans if plan["insurer_naic"]}
+        index_exhibit_prices(exhibit_history, filing_plans)
         types_by_filing[source["filing_id"]] = read_plan_types(source, archive)
 
+    # Calculate filing means before selecting renewals or checking this year's
+    # approved premiums. Plans outside the eventual modeling table can contribute.
+    prices, statuses, filing_means = filing_requests(sources, naics_by_filing, exhibit_history)
     candidates = build_candidates(plans, types_by_filing)
     print("Checking both premiums for", len(candidates), "possible renewals.")
     verified = verify_renewals(candidates, sources, prior_prices)
@@ -867,7 +907,7 @@ def main():
     calculated_change = 100 * (checked["approved_premium"] / checked["prior_premium"] - 1)
     assert ((checked["rate_change_pct"] - calculated_change).abs() < 0.000001).all()
 
-    data = add_requested_changes(data, sources)
+    data = add_requested_changes(data, prices, statuses, filing_means, sources)
     coverage = data.groupby(["market", "benefit_year"]).agg(
         before=("plan_id", "size"), retained=("requested_rate_change_pct", "count")
     )
@@ -880,6 +920,8 @@ def main():
     # This rule applies to every year. A genuine 0% request is not missing.
     data = data[data["requested_rate_change_pct"].notna()].copy()
     assert data["requested_status"].eq("verified").all()
+    assert data[["filing_id", "filing_mean_requested_pct"]].notna().all().all()
+    assert data.groupby("filing_id")["filing_mean_requested_pct"].nunique().eq(1).all()
     assert not data.duplicated(key).any()
     calculated_request = 100 * (data["proposed_premium"] / data["prior_premium"] - 1)
     assert ((data["requested_rate_change_pct"] - calculated_request).abs() < 0.000001).all()
@@ -888,7 +930,8 @@ def main():
     columns = [
         "benefit_year", "insurer", "insurer_naic", "plan_id", "rating_region",
         "metal_level", "product_type", "plan_design",
-        "prior_members", "prior_premium", "requested_rate_change_pct", "rate_change_pct"
+        "prior_members", "prior_premium", "requested_rate_change_pct", "rate_change_pct",
+        "filing_id", "filing_mean_requested_pct"
     ]
     DATA_DIR.mkdir(exist_ok=True)
     for market in ["individual", "small_group"]:

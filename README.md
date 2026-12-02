@@ -1,25 +1,33 @@
-# New York health insurance premium renewals
+# Predicting New York health insurance premium renewals
 
 AMS595 group project at Stony Brook University.
 
-We use multiple linear regression to predict the percentage change in the approved premium when a health insurance plan renews. We build one model for the individual market and another for the small-group market.
+When an insurer requests larger premium increases for some plans than for others in the same filing, how much of that difference carries through to approval? We compare one regression slope per market with separate slopes for each insurer in that market. Both approaches predict the approved percentage change for each renewing adult basic plan in a rating region. Each plan–region observation has equal weight.
 
-## Files
+## Run the notebooks
 
-| File | Contents |
+The three notebooks each read the two CSVs directly and include the saved tables and figures.
+
+| Notebook | What to look for |
 |---|---|
-| `prepare_data.py` | Downloads the public filings, matches renewals, combines plan versions, verifies requested premiums and saves the two filtered datasets. |
-| `analysis.ipynb` | Data exploration, two multiple linear regressions, coefficient tables and evaluation on 2027. Includes the executed tables and plots. |
-| `data/individual.csv` | 5,226 individual-market basic-plan observations with verified requested changes. |
-| `data/small_group.csv` | 57,017 small-group basic-plan observations with verified requested changes. |
+| [1. Data exploration and visualization](data_exploration.ipynb) | Which plans and filings make up each market? How much do requests and approvals vary? |
+| [2. Shared slope](shared_slope.ipynb) | Estimate one slope for each market and choose how to set a filing’s expected approval level using earlier years. |
+| [3. Insurer-specific slopes](insurer_slopes.ipynb) | Give each insurer its own slope. Compare both models with the benchmark on identical observations. |
 
-The script uses ordinary functions, loops, dictionaries, regular expressions and pandas. Its numbered sections follow the order of the work. The file-reading helpers handle differences between the public ZIP, Excel and PDF files.
+To run locally from the repository folder:
 
-## Outcome and predictors
+```bash
+python -m pip install numpy pandas matplotlib notebook
+python -m notebook
+```
+
+Open any notebook and run its cells from top to bottom. The inputs are [individual.csv](data/individual.csv) (5,226 observations) and [small_group.csv](data/small_group.csv) (57,017 observations). [prepare_data.py](prepare_data.py) rebuilds both from the public filings.
+
+## Data and observation unit
 
 One row represents a renewing adult **basic plan**, identified by `market + insurer_naic + plan_id + rating_region + benefit_year`. The exported `plan_id` is the first 14 characters of the source's 16-character HIOS identifier. Market is represented by the separate CSV files. Different versions of the same basic plan are combined; different insurers, basic plans, regions and years remain separate. Plans are never combined merely because their rate changes match.
 
-The premium is the monthly price before subsidies for single-adult coverage. Small-group comparisons use the single-subscriber rate for first-quarter renewals in both years. Each regression observation receives equal weight, so a basic plan with more versions no longer contributes more observations.
+The premium is the monthly price before subsidies for single-adult coverage. Small-group comparisons use the single-subscriber rate for first-quarter renewals in both years.
 
 The outcome is
 
@@ -33,6 +41,8 @@ For example, $500 increasing to $550 gives an outcome of 10, meaning a 10% incre
 |---|---|
 | `rate_change_pct` | Outcome, expressed as a percentage. |
 | `requested_rate_change_pct` | Plan-level percentage change requested by the insurer before DFS's decision. A predictor, calculated from a verified proposed premium and the same prior premium used for the outcome. |
+| `filing_id` | SERFF filing identifier. Groups comparable observations when estimating the historical within-filing slope. |
+| `filing_mean_requested_pct` | Unweighted mean request over the filing’s comparable plan–region pairs with proposed and prior-year prices, available before the new decision. |
 | `prior_premium` | Previous year's comparable monthly premium in dollars. |
 | `prior_members` | Sum of enrollment across the basic plan's retained versions in that region, measured in March before the new rate decision. If any version's count is missing, the combined total is blank. Actual zeros remain zero. |
 | `rating_region` | New York rating region. Treat it as categorical. |
@@ -40,7 +50,7 @@ For example, $500 increasing to $550 gives an outcome of 10, meaning a 10% incre
 | `product_type` | Network arrangement such as HMO, EPO, PPO or POS. |
 | `plan_design` | Standard or nonstandard plan design. |
 | `insurer` | Company name, included to make the records easy to read. |
-| `insurer_naic` | Legal insurer identifier. Use it as a category when including company in the regression. It groups the same insurer across company name changes. |
+| `insurer_naic` | Legal insurer identifier. Identifies the insurer across name changes for historical averages and company slopes. |
 | `plan_id` | The 14-character basic HIOS plan identifier, without the two-character version suffix. Keep it out of the predictors. |
 | `benefit_year` | Year of the new premium. Use it to split training from testing. Keep it out of the predictors. |
 
@@ -54,9 +64,9 @@ The script first matches and verifies source records at the version level, then 
 
 Before checking requested-rate coverage, 14,452 individual version rows become 5,428 observations, and 86,889 small-group version rows become 57,017 observations: **62,445 observations in total**. Every group's prior premium, approved premium and outcome agrees across versions. The key remains unique after the requested-rate filtering described below.
 
-There are two unresolved `plan_design` conflicts: Oscar (`insurer_naic = 15281`), basic plan `74289NY2770015`, benefit year 2024, in New York and Long Island. In filing `OHIN-133662826`, Exhibit 23 labels version `03` Standard and the other retained versions Non-Standard; Exhibit 18 does not resolve the discrepancy. Both merged values are blank. The notebook encodes these as an explicit `Unknown` category, with category levels determined from training data. All other shared attributes agree.
+There are two unresolved `plan_design` conflicts: Oscar (`insurer_naic = 15281`), basic plan `74289NY2770015`, benefit year 2024, in New York and Long Island. In filing `OHIN-133662826`, Exhibit 23 labels version `03` Standard and the other retained versions Non-Standard; Exhibit 18 does not resolve the discrepancy. Both merged values are blank. The models can score those rows because their formulas use the requested change and filing information. All other shared attributes agree.
 
-Before requested-rate filtering, the combined enrollment total is missing for 512 individual and 16,594 small-group observations. These include 125 and 339 groups, respectively, where only some versions have missing enrollment; their known partial sums are not treated as complete totals. The 2,249 individual and 33,307 small-group groups with complete counts summing to zero remain zero. Enrollment values are unchanged for retained rows. Missing enrollment totals are handled by the existing training-median replacement and missing-enrollment indicator.
+Before requested-rate filtering, the combined enrollment total is missing for 512 individual and 16,594 small-group observations. These include 125 and 339 groups, respectively, where only some versions have missing enrollment; their known partial sums are not treated as complete totals. The 2,249 individual and 33,307 small-group groups with complete counts summing to zero remain zero. Enrollment values are unchanged for retained rows. Enrollment is used for descriptive summaries. Neither regression requires an enrollment value.
 
 ## Requested premium changes
 
@@ -93,55 +103,47 @@ Requested-rate coverage is checked separately for each market and year:
 
 The remaining gaps are all in the individual market. The 2025 and 2027 Aetna posted proposed workbooks have the wrong effective years, leaving 64 rows unverified in each year. Highmark's proposed files omit 24 relevant plan–region prices in 2024 and 48 in 2026; Independent Health omits two relevant Buffalo prices in 2026. Those rows are excluded without substituting other rates or carrying a request from another year. The retained data contains 76 negative requested changes for individual plans and 276 for small-group plans. There are no exact 0% requests in these retained sources; a focused check confirms the filtering rule would retain a genuine zero.
 
-## Training and testing
+## Comparing the regressions
 
-| Market | Training, 2024–2026 | Testing, 2027 |
-|---|---:|---:|
-| Individual | 4,051 | 1,175 |
-| Small group | 41,781 | 15,236 |
+Both models make a plan-level prediction in percentage points:
 
-Year is excluded from the predictors. We assume the relationship between plan characteristics and renewal changes is reasonably stable over these recent years. The 2027 test evaluates that assumption.
-
-The notebook uses requested rate change, prior premium, `log(1 + prior_members)`, a missing-enrollment indicator, rating region, metal level, product type, plan design and insurer identity. Requested rate change enters directly, in percentage points. Prior premium is divided by 100 so its coefficient describes a $100 difference. Categories become dummy variables with one reference category each. Missing enrollment is replaced with the training median; the separate missing indicator distinguishes these records from reported zeros. All fitted preprocessing uses training data only. Requested changes are complete in the exported datasets and receive no missing-value treatment.
-
-The two models use NumPy least squares, following the matrix approach in Python Lecture 5. The notebook explains dummy encoding and the use of `np.linalg.lstsq` instead of explicitly inverting a matrix. It follows Tamhane and Dunlop (2000), *Statistics and Data Analysis: From Elementary to Intermediate*, Chapter 11: least squares (§11.2), residual analysis (§11.5), dummy variables (§11.6.3), and training/test evaluation (§11.8).
-
-The test concerns later renewals for known insurers: all test insurers occur in training. About 92.2% of individual and 93.8% of small-group test rows have an insurer–basic-plan–region combination observed in the retained training data. For a test on unfamiliar insurers, keep all rows from each insurer together and omit insurer identity from that version of the model. Combining versions removes that source of repeated observations, but plans still recur across years and regions and share insurer decisions; the rows should not be treated as independent insurer decisions for significance tests. Results apply to the retained rows with verified requests; the exclusions change the mix of individual plans being evaluated.
-
-## Running the analysis
-
-The notebook reads the existing CSVs; rebuilding the source data is not required. Install these packages once:
-
-```bash
-python -m pip install numpy pandas matplotlib notebook
+```text
+predicted approved change = historical starting level
+                          + slope × (plan request − filing mean request)
 ```
 
-From the repository folder, open the notebook and run its cells from top to bottom:
+**Estimating the slope.** In each completed training filing we subtract the mean plan request from each request and the mean approved change from each approval. Least squares through the origin on these paired differences measures how much of a one-point difference in request carries through to approval. Notebook 2 pools the training filings in each market. Notebook 3 fits the same calculation separately for each insurer within its market. An insurer with no training history or with less than 0.01 percentage points of root-mean-square within-filing request variation uses the shared slope. The calculation uses the slope as fitted, including values above 1.
 
-```bash
-python -m notebook analysis.ipynb
-```
+**Forecasting a new filing.** Subtract the pre-decision `filing_mean_requested_pct` from the plan’s request. The script calculates this mean using all verifiable proposed plan–region prices with a single comparable prior-year premium in final Exhibit 23. It matches the same basic plan, insurer, market and region across the two years. This allows each plan–region pair to contribute once even when it has several versions. Eligibility for this mean uses information available when the proposal is submitted. The pre-decision filing mean can differ from the mean of the rows ultimately retained for evaluation. The prediction formula uses the unweighted mean supplied with the CSV. For a future filing with no comparable pairs, the extraction uses the filing’s published requested action as its reference. None of the 101 filings in these two model datasets needed that fallback.
 
-The notebook keeps its tables and figures inline and creates no additional data files. GitHub also displays the saved outputs without running Python.
+**Setting the starting level.** We tested giving the insurer’s own history a weight of 0%, 50% or 100%, with the balance from the market’s history. The market average uses all earlier training rows. Each insurer’s history is the average of its annual means, giving each observed year equal weight. An insurer new to the training sample starts at the market average. For each market we chose the weight giving the shared-slope model the lowest average MAE over two validation years, giving each year equal weight. Both slope models use that same choice. Individual plans use equal weights on insurer and market history. Small-group plans use market history.
 
-## Regression results with requested rate changes
+| Prediction year | Years available for fitting | Purpose |
+|---|---|---|
+| 2025 | 2024 | Validation |
+| 2026 | 2024–2025 | Validation |
+| 2027 | 2024–2026 | Later-year comparison |
 
-One updated regression is fitted for each market, adding requested rate change to the existing predictors. The benchmark is recalculated from each market's retained training observations and predicts that mean for every test row. MAE and RMSE are in percentage points; smaller values are better. The 2027 outcomes were already examined in the earlier analysis, so this is an updated evaluation, not a new untouched test.
+Each score compares predictions with the observed approved changes, using the same rows for all three methods. The **benchmark** always predicts the mean of that market’s earlier training outcomes. MAE is average absolute error in percentage points. RMSE gives extra weight to large errors. Test R² compares squared error to predictions using the observed test mean. The 2027 comparison covers 1,175 individual rows and 15,236 small-group rows. This year had already been examined during earlier project work, so these scores are retrospective. Repeated plans share filings and many insurers have at most three years of training history.
 
-| Market, 2027 test | Benchmark MAE | Regression MAE | Regression RMSE | Regression R² |
-|---|---:|---:|---:|---:|
-| Individual | 6.78 | 6.48 | 9.40 | -0.204 |
-| Small group | 4.26 | 5.25 | 7.84 | -1.397 |
+## Model comparison
 
-The individual regression improves on the training-mean benchmark, but its errors remain substantial. The small-group regression performs worse than the benchmark. Both negative test R² values indicate poor prediction relative to the retrospective test mean; that test mean was not used to fit or predict.
+| 2027 market | Method | MAE (points) | RMSE (points) | R² |
+|---|---|---:|---:|---:|
+| Individual | Historical market mean | 6.781 | 9.800 | −0.310 |
+| Individual | Shared slope | 4.695 | 7.143 | 0.304 |
+| Individual | Insurer-specific slopes | 4.670 | 7.137 | 0.305 |
+| Small group | Historical market mean | 4.264 | 5.285 | −0.089 |
+| Small group | Shared slope | 3.853 | 4.766 | 0.114 |
+| Small group | Insurer-specific slopes | 3.853 | 4.765 | 0.114 |
 
-All summaries, coefficients, benchmarks and scores have been recalculated using the retained basic-plan observations. The fitted requested-change coefficients are 0.717 for individual plans and 0.891 for small-group plans: holding other predictors fixed, a one-percentage-point larger request is associated with that many percentage points in the fitted approved change. These are predictive associations, not causal estimates.
+The shared slope reduced 2027 MAE by **30.8% for individual plans** and **9.6% for small-group plans** relative to the benchmark. Giving each insurer its own slope reduced individual MAE by another 0.024 percentage points. In the small-group market the two MAEs differed by less than 0.001 points. Neither 2027 market needed a fallback for an unseen insurer or a weakly identified insurer slope.
 
-Training R² is 0.817 for individual plans and 0.887 for small-group plans, but the later-year results remain poor. The regressions overpredict 2027 increases by 5.05 and 4.97 percentage points on average, respectively. The notebook retains the agreed exclusion of year and reports this result without tuning to test performance. These results do not establish that the assumed relationship is stable across years. Further model choices should use validation within 2024–2026; 2027 has already been examined and should not be repeatedly reused for model selection.
+We use the shared slope as the main project model. It gives nearly the same prediction accuracy with one slope per market, and it also beat the benchmark in both earlier validation years for both markets. The insurer-specific slopes offer a way to describe company differences. The comparisons give limited evidence that those differences improve next-year forecasts. The earlier multiple regression used the absolute request and plan characteristics. On the same 2027 rows, its MAE was 6.478 points for individual plans and 5.252 for small groups. [Earlier regression and saved results](https://github.com/observerhan/ams595-ny-premium-renewals/blob/ca104ca2a9ce89d9230c179788ecf452dd184112/analysis.ipynb)
 
 ## Running the extraction
 
-The two CSVs are ready to use. To rebuild them, use Python 3.11 or later and install the packages below once.
+To rebuild the two CSVs, use Python 3.11 or later and install the following packages.
 
 ```bash
 python -m pip install pandas openpyxl xlrd lxml pypdf
@@ -154,8 +156,6 @@ python prepare_data.py
 ```
 
 The script prints progress, conflicting shared attributes, counts before and after combining versions, requested-rate coverage before/dropped/retained for each market and year, and final dataset counts. Downloads are saved in a neighboring folder called `ams595_downloads` and reused on later runs. Change `DOWNLOAD_DIR` near the beginning of the script to choose another location. A first run downloads several hundred megabytes and can take several minutes.
-
-A `requirements.txt` file is optional. It lists external Python packages and can specify their versions, allowing `pip install -r requirements.txt` to install them together. This repository keeps the installation command here. Python's ZIP, file, date and decimal tools are part of its standard library.
 
 ## Data sources
 
