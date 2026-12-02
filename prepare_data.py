@@ -403,18 +403,20 @@ CMS_2026 = "https://www.cms.gov/files/zip/newyorksbepuf2026.zip"
 
 
 
-def read_price_sheet(rows, year, excel_date_system, prices):
+def read_price_sheet(rows, year, excel_date_system, prices, check_issuer=False, issuer_aliases=None):
     january = date(year, 1, 1)
-    effective = method = None
+    effective = method = issuer = None
     columns = {}
     for row in rows:
         if not row:
             continue
         first = str(row[0]).strip()
         label = first.lower().rstrip("*")
-        if label == "rate effective date":
+        if label == "hios issuer id":
+            issuer = clean(row[1] if len(row) > 1 else None).removesuffix(".0")
+        elif label == "rate effective date":
             # Older .xls workbooks store the date as a number.
-            value = row[1]
+            value = row[1] if len(row) > 1 else None
             if value is None or value == "":
                 break
             if isinstance(value, (int, float)):
@@ -423,10 +425,13 @@ def read_price_sheet(rows, year, excel_date_system, prices):
             if effective != january:
                 break
         elif label == "rating method":
-            method = str(row[1]).strip().lower()
+            method = clean(row[1] if len(row) > 1 else None).lower()
         elif label == "plan id":
             columns = {str(name).strip().lower().rstrip("*"): i for i, name in enumerate(row)}
         elif columns and effective == january and re.fullmatch(r"\d{5}NY\d{7}", first):
+            allowed = {issuer} | set((issuer_aliases or {}).get(issuer, []))
+            if check_issuer and first[:5] not in allowed:
+                continue
             age = str(row[columns["age"]]).strip()
             if method != "family-tier rates" and not (method == "age-based rates" and age in ("40", "40.0")):
                 continue
@@ -438,16 +443,16 @@ def read_price_sheet(rows, year, excel_date_system, prices):
                 prices[first, int(region[1])].add(price)
 
 
-def read_rate_template(content, year):
+def read_rate_template(content, year, check_issuer=False, issuer_aliases=None):
     """Read one DFS Approved Rates or Proposed Rates file, including zipped workbooks."""
     prices = defaultdict(set)
     if content.startswith(bytes.fromhex("D0CF11E0A1B11AE1")):  # Excel .xls
         workbook = xlrd.open_workbook(file_contents=content, on_demand=True, ragged_rows=True)
         for title in workbook.sheet_names():
-            if "rate table" in title.lower():
+            if check_issuer or "rate table" in title.lower():
                 sheet = workbook.sheet_by_name(title)
                 rows = (sheet.row_values(i, 0, 15) for i in range(sheet.nrows))
-                read_price_sheet(rows, year, workbook.datemode, prices)
+                read_price_sheet(rows, year, workbook.datemode, prices, check_issuer, issuer_aliases)
                 workbook.unload_sheet(title)
         workbook.release_resources()
     else:
@@ -455,15 +460,15 @@ def read_rate_template(content, year):
             if "xl/workbook.xml" in archive.namelist():  # Excel .xlsx or .xlsm
                 workbook = openpyxl.load_workbook(BytesIO(content), read_only=True, data_only=True)
                 for title in workbook.sheetnames:
-                    if "rate table" in title.lower():
+                    if check_issuer or "rate table" in title.lower():
                         rows = workbook[title].iter_rows(values_only=True, max_col=15)
-                        read_price_sheet(rows, year, int(workbook.epoch.year == 1904), prices)
+                        read_price_sheet(rows, year, int(workbook.epoch.year == 1904), prices, check_issuer, issuer_aliases)
                 workbook.close()
             else:  # DFS sometimes bundles several workbooks in a single download.
                 for name in archive.namelist():
                     if (name.lower().endswith((".xls", ".xlsx", ".xlsm", ".zip"))
                             and "__MACOSX/" not in name and not name.split("/")[-1].startswith((".", "~"))):
-                        for key, amounts in read_rate_template(archive.read(name), year).items():
+                        for key, amounts in read_rate_template(archive.read(name), year, check_issuer, issuer_aliases).items():
                             prices[key].update(amounts)
     return prices
 
@@ -592,7 +597,7 @@ def merge_plan_versions(data):
         data[column] = pd.to_numeric(data[column], errors="coerce")
 
     key = ["market", "insurer_naic", "plan_id", "rating_region", "benefit_year"]
-    shared = ["insurer", "metal_level", "product_type", "plan_design",
+    shared = ["filing_id", "insurer", "metal_level", "product_type", "plan_design",
               "prior_premium", "approved_premium", "rate_change_pct"]
     combined = []
     conflicts = 0
@@ -622,7 +627,201 @@ def merge_plan_versions(data):
     return result
 
 
-# 6. Run the steps and save one table for each market.
+# 6. Match the insurer's proposed premiums before exporting either market.
+def fidelis_requested_confirmation(application_content):
+    """Read adult single-subscriber rates from the dated, pre-decision application."""
+    pdf = PdfReader(BytesIO(application_content))
+    if len(pdf.pages) < 171:
+        return {}
+    cover = pdf.pages[0].extract_text()
+    company = pdf.pages[1].extract_text()
+    submitted = re.search(r"Date Submitted:\s*(\d{2})/(\d{2})/(\d{4})", cover)
+    generated = re.search(r"Generated\s+(\d{2})/(\d{2})/(\d{4})", cover)
+    if not submitted or not generated:
+        return {}
+    submitted_date = date(int(submitted[3]), int(submitted[1]), int(submitted[2]))
+    generated_date = date(int(generated[3]), int(generated[1]), int(generated[2]))
+    # The SERFF application was generated while still Assigned, before the DFS
+    # 2026 rate-decision announcement on August 29, 2025. This is document text,
+    # not a PDF file creation-time assumption.
+    if not (submitted_date == date(2025, 5, 15)
+            and generated_date == date(2025, 5, 28)
+            and submitted_date <= generated_date < date(2025, 8, 29)
+            and "CECO-134513476" in cover
+            and "SERFF Status: Assigned" in cover
+            and "Individual Exchange - 2026 Rate Filing" in cover
+            and "CoCode: 16352" in company
+            and "Market Type: Individual" in company):
+        return {}
+
+    prices = defaultdict(set)
+    # PDF page 43 is the original family-tier table; page 171 repeats it.
+    # Both include the 14-character plan ID, numeric rating area and Individual Rate.
+    for page_number in [43, 171]:
+        text = pdf.pages[page_number - 1].extract_text()
+        if not all(label in text for label in [
+            "HIOS Issuer ID* 25303", "Rate Effective Date* 1/1/2026",
+            "Rate Expiration Date* 12/31/2026", "Rating Method* Family-Tier Rates",
+            "Plan ID* Rating Area ID* Individual Rate*"
+        ]):
+            return {}
+        rows = re.findall(
+            r"(?m)^(25303NY\d{7})\s+Rating Area ([1-8])\s+([\d,]+\.\d{2})"
+            r"(?:\s+[\d,]+\.\d{2}){7}\s*$", text
+        )
+        if len(rows) != 124:
+            return {}
+        for plan, region, value in rows:
+            price = Decimal(value.replace(",", ""))
+            if price <= 0:
+                return {}
+            prices[plan, int(region)].add(price)
+    return prices
+
+
+def cdphp_2024_requested_prices(pdf_bytes):
+    """Confirm Q1 prices where all four proposed template tabs say January."""
+    pdf = PdfReader(BytesIO(pdf_bytes))
+    if len(pdf.pages) < 152:
+        return {}
+    cover = " ".join(pdf.pages[0].extract_text().split())
+    required = ["SERFF Tr Num: CAPD-133641927", "Date Submitted: 05/10/2023",
+                "SERFF Status: Pending State Action", "Generated 05/22/2023",
+                "Effective Date Requested: 01/01/2024"]
+    if not all(value in cover for value in required):
+        return {}
+    instructions = " ".join(pdf.pages[112].extract_text().split())
+    required = ["SUMMARY OF REQUESTED 2024 PREMIUM RATES", "NAIC Code: 95491",
+                "Market Segment: Small Group",
+                "First Quarter 2021 - 2024 for Small Group (Employee only)"]
+    if (not all(value in instructions for value in required)
+            or "Single Quarter 1 rate" not in clean(pdf.pages[151].extract_text())):
+        return {}
+
+    prices = defaultdict(set)
+    # Exhibit 23 is printed across pages. Matching vertical positions pair each
+    # plan ID with its regional prices, retaining the blank discontinued rows.
+    for id_page, rate_page, expected_ids in [(114, 122, 113), (115, 123, 23)]:
+        ids = {}
+
+        def read_id(text, matrix, position, font, size):
+            value = text.strip()
+            if 149 < position[4] < 178 and re.fullmatch(r"94788NY\d{9}", value):
+                ids[round(position[5], 2)] = value[:14]
+
+        pdf.pages[id_page - 1].extract_text(visitor_text=read_id)
+        if len(ids) != expected_ids:
+            return {}
+
+        def read_price(text, matrix, position, font, size):
+            value = text.strip()
+            y = round(position[5], 2)
+            if y not in ids or not re.fullmatch(r"\d+\.\d{2}", value):
+                return
+            for region, left, right in [(1, 50, 75), (3, 100, 125),
+                                        (6, 175, 200), (7, 200, 225)]:
+                if left < position[4] < right:
+                    prices[ids[y], region].add(Decimal(value))
+
+        pdf.pages[rate_page - 1].extract_text(visitor_text=read_price)
+
+    if len(prices) != 256 or not all(len(values) == 1 for values in prices.values()):
+        return {}
+    return prices
+
+
+def highmark_2024_issuer_aliases(application_content):
+    """Confirm a NAIC code mistakenly entered in the proposed HIOS header."""
+    pdf = PdfReader(BytesIO(application_content))
+    if len(pdf.pages) < 88:
+        return {}
+    cover = clean(pdf.pages[0].extract_text())
+    if not all(value in cover for value in [
+        "SERFF Tr Num: HLTH-133667407", "Date Submitted: 05/10/2023",
+        "SERFF Status: Pending Industry Response", "Generated 05/22/2023",
+        "Effective Date Requested: 01/01/2024", "Small Group 2024 ACA"
+    ]):
+        return {}
+    if ("CoCode: 55204" in clean(pdf.pages[1].extract_text())
+            and "Issuer HIOS ID: 49526" in clean(pdf.pages[75].extract_text())
+            and "Issuer HIOS ID: 36346" in clean(pdf.pages[87].extract_text())):
+        return {"55204": {"36346", "49526"}}
+    return {}
+
+
+def add_requested_changes(data, sources):
+    """Match official Proposed Rates within each verified filing and insurer."""
+    prices = {}
+    statuses = {}
+    for source in sources:
+        filing, year, market = source["filing_id"], source["year"], source["market"]
+        filing_rows = data[data["filing_id"] == filing]
+        if filing_rows.empty:
+            continue
+        naics = filing_rows["insurer_naic"].dropna().unique()
+        # NAIC comes from Exhibit 23 in this filing, not from a company-name guess.
+        context_matches = (len(naics) == 1
+                           and filing_rows["benefit_year"].eq(year).all()
+                           and filing_rows["market"].eq(market).all()
+                           and filing_rows["insurer"].eq(source["insurer"]).all()
+                           and filing in source["proposed_url"])
+        if not context_matches:
+            print("Unverified proposed-rate filing identity:", filing)
+            continue
+        prefix = (filing, market, str(naics[0]), year)
+        print("Reading proposed rates:", year, market, filing)
+        content = download(source["proposed_url"])
+        aliases = {}
+        if filing == "HLTH-133667407" and market == "small_group" and year == 2024 and str(naics[0]) == "55204":
+            aliases = highmark_2024_issuer_aliases(download(source["application_url"]))
+        proposed = read_rate_template(content, year, check_issuer=True, issuer_aliases=aliases)
+
+        # A contradictory duplicate download is not proof of a pre-decision request.
+        duplicated = content == download(source["approved_url"])
+        different_actions = source["requested_filing_change_pct"] != source["approved_filing_change_pct"]
+        if duplicated and different_actions and filing != FIDELIS_2026:
+            print("Unverified identical proposed/approved downloads:", filing)
+            continue
+        confirmation = None
+        if filing == FIDELIS_2026:
+            confirmation = fidelis_requested_confirmation(download(source["application_url"]))
+        elif filing == "CAPD-133641927" and market == "small_group" and year == 2024 and str(naics[0]) == "95491":
+            confirmation = cdphp_2024_requested_prices(download(source["application_url"]))
+
+        for (plan, region), amounts in proposed.items():
+            key = prefix + (plan, region)
+            price = only_price(amounts)
+            if confirmation is not None:
+                # Documentary evidence can resolve a conflicting template; do not
+                # assume that the first or smallest listed premium is the Q1 rate.
+                price = only_price(confirmation.get((plan, region), set()))
+                if price is None or price not in amounts:
+                    statuses[key] = "unverified"
+                    continue
+            if price is None:
+                statuses[key] = "conflicting"
+            else:
+                prices[key] = price
+                statuses[key] = "verified"
+
+    regions = {name: number for number, name in REGIONS.items()}
+    records = []
+    for row in data.to_dict("records"):
+        key = (row["filing_id"], row["market"], str(row["insurer_naic"]),
+               row["benefit_year"], row["plan_id"], regions[row["rating_region"]])
+        proposed = prices.get(key)
+        prior = money(row["prior_premium"])
+        row["requested_status"] = statuses.get(key, "missing_or_unverified")
+        row["proposed_premium"] = float("nan")
+        row["requested_rate_change_pct"] = float("nan")
+        if proposed is not None and prior is not None:
+            row["proposed_premium"] = float(proposed)
+            row["requested_rate_change_pct"] = float(f"{100 * (proposed / prior - 1):.6f}")
+        records.append(row)
+    return pd.DataFrame(records)
+
+
+# 7. Run the steps and save one table for each market.
 def main():
     # We only read cell values, so Excel formatting warnings can be ignored.
     warnings.filterwarnings(
@@ -668,11 +867,28 @@ def main():
     calculated_change = 100 * (checked["approved_premium"] / checked["prior_premium"] - 1)
     assert ((checked["rate_change_pct"] - calculated_change).abs() < 0.000001).all()
 
+    data = add_requested_changes(data, sources)
+    coverage = data.groupby(["market", "benefit_year"]).agg(
+        before=("plan_id", "size"), retained=("requested_rate_change_pct", "count")
+    )
+    coverage["dropped"] = coverage["before"] - coverage["retained"]
+    print("Requested-rate coverage by market and year:")
+    print(coverage[["before", "dropped", "retained"]].to_string())
+    print("Requested-rate verification:")
+    print(data.groupby(["market", "benefit_year", "requested_status"]).size().to_string())
+
+    # This rule applies to every year. A genuine 0% request is not missing.
+    data = data[data["requested_rate_change_pct"].notna()].copy()
+    assert data["requested_status"].eq("verified").all()
+    assert not data.duplicated(key).any()
+    calculated_request = 100 * (data["proposed_premium"] / data["prior_premium"] - 1)
+    assert ((data["requested_rate_change_pct"] - calculated_request).abs() < 0.000001).all()
+
     # Export basic plan IDs; exchange/CSR and version fields stay out of the tables.
     columns = [
         "benefit_year", "insurer", "insurer_naic", "plan_id", "rating_region",
         "metal_level", "product_type", "plan_design",
-        "prior_members", "prior_premium", "rate_change_pct"
+        "prior_members", "prior_premium", "requested_rate_change_pct", "rate_change_pct"
     ]
     DATA_DIR.mkdir(exist_ok=True)
     for market in ["individual", "small_group"]:
